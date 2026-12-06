@@ -1,4 +1,4 @@
-import { copyFileSync, existsSync, readdirSync, readFileSync } from 'node:fs';
+import { copyFileSync, existsSync, readdirSync, readFileSync, renameSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { CLAUDE_BIN, CODEX_BIN, PAPER_ROOT, type ModelConfig } from './config.ts';
@@ -88,6 +88,13 @@ export async function runSession(opts: {
 	timeoutMs: number;
 }): Promise<SessionMetrics> {
 	const { model, dir, prompt, resumeId, logFile, timeoutMs } = opts;
+	// A ticket interrupted by a rate limit is re-run with the same attempt number. Keep the interrupted session's files
+	// (renamed out of the *.jsonl / *.json globs) so its tokens still count in the study-level totals.
+	if (existsSync(logFile)) {
+		const tag = `.interrupted-${Date.now()}`;
+		for (const f of [logFile, ...['.stderr.txt', '.rollout.jsonl', '.metrics.json'].map((x) => logFile.replace(/\.jsonl$/, x))])
+			if (existsSync(f)) renameSync(f, f + tag);
+	}
 	const isClaude = model.harness === 'claude';
 	const bin = isClaude ? CLAUDE_BIN : CODEX_BIN;
 	const args = isClaude ? claudeArgs(model, prompt, resumeId) : codexArgs(model, prompt, dir, resumeId);

@@ -307,3 +307,10 @@ Times are UTC.
 - Tag `prereg-v1` → commit 9956e5d.
 - SHA-256 of `01-preregistration/PREREGISTRATION.md`: `9d6a81b8c4c32a91f9dd8c9a96197ed99c4d49b14c33756b388da03d8c256817`.
 - No main-run data exist at this point (only `pilot` stage and the aborted pilot under `data/aborted/`).
+
+## 2026-12-06 14:50: harness bookkeeping change after the freeze, before any main-run data
+- `runSession` now renames an existing session log (and its stderr, rollout and metrics files) to `*.interrupted-<ts>` before it is overwritten.
+  A rate-limited ticket is re-run with the same attempt number (rate limits do not count as attempts), so the interrupted session's
+  transcript used to be overwritten and its tokens lost from the study-level totals.
+- No measured outcome changes: the evaluated snapshot, the per-ticket metrics and the analysis inputs are the same. Only the
+  "study meta" token and time totals become complete.
