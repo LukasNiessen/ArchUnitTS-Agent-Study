@@ -3,7 +3,26 @@
 *Draft. Results sections are filled in from `data/derived/` after the main runs.*
 
 ## Abstract
-<!-- RESULTS -->
+Coding agents can be told about a project's architecture in prose (AGENTS.md) or held to it by executable architecture tests in
+the test suite and CI. We ran a pre-registered 2×2 experiment: prose rules {off, on} × ArchUnitTS tests {off, on}.
+- **Projects:** three TypeScript projects. hono and the immich server are open source; the third is a purpose-built hexagonal monolith that is in no training set.
+- **Tickets:** four-ticket chains with a fresh agent session per ticket and simulated PR CI.
+- **Models:** Claude Opus 5.5, Claude Sonnet 4.6, GPT-6.2-Astra and GPT-5.6-Sol in Claude Code and Codex. A sweep added four more models.
+- **Scale:** 120 chains, 480 tickets and 877 million agent tokens in the main run.
+
+Conformance was measured on pristine rules with ArchUnitTS and, independently, with dependency-cruiser.
+
+**Results:**
+- **Tests vs nothing (H1):** without any rules, 6.3% of tickets introduced a new violation of a visible rule (6/96). With ArchUnitTS tests, none did (0/96). The risk difference is 6.3 pp (95% CI 2.1–10.4), Holm-adjusted p = 0.032, so H1 is supported.
+- **Tests on top of prose (H2):** not supported. The same rules written as prose also brought violations to zero (0/96), which left the tests nothing to add.
+- **Mechanism:** agents ran the tests themselves, saw the failure, and fixed the design before stopping. CI never had to catch a violation, and no agent weakened or bypassed a test.
+- **Cost and correctness:** the tests cost nothing measurable in tokens, time or money. Correctness was non-inferior.
+- **Rigidity:** when the architecture legitimately had to change, agents updated the rule without extra cost.
+- **Spill-over:** the tests did not protect rules they did not encode.
+- **Quality:** blinded judges from two vendors rated the design of tests-arm changes slightly higher. They disagreed on overall preference.
+
+The base rate of violations was low, and zero on the clean hexagonal project, so the absolute benefit is small for current models
+on well-structured code. Executable tests turn the prose result, which is a behavioural tendency, into a guarantee at merge time.
 
 ## 1 Introduction
 Coding agents now implement whole tickets in real repositories. They are good at making tests pass and at producing working
@@ -303,7 +322,29 @@ sweep and the pooled data). "Core" means the four core models and all four arms:
 - **Why it matters for HONO-202:** the trusted-networks feature tempts agents in two directions. Importing `ip-restriction` breaks V4 (encoded). Reaching into `helper/conninfo` internals breaks H3 (not encoded). Agents with the tests avoided the first and still did the second.
 
 ### 4.7 Quality (E4)
-E4_PENDING
+- **Data:** 192 ticket pairs in the core (96 A/T, 96 P/PT), each judged by Claude Opus 5.5 and by GPT-6.2-Astra, which makes 384 judgements.
+  - Every judgement was parsed on the first attempt.
+  - Position bias is small: the change shown first won 49.7% (Claude) and 53.1% (Astra) of the time.
+  - Agreement between the judges on the preferred change is fair: κ = 0.35, 67% raw agreement.
+  - The Claude judge is far less confident than the Astra judge (mean confidence 2.8 vs 4.3 out of 5).
+
+**Table 3.** Preference for the treatment change (ties count 0.5) and score differences, treatment minus control, on 1–5 scales, with
+95% CIs over chain pairs. Exploratory, so no claims of significance.
+
+| Contrast | Pref. treatment | sign-flip p | Overall | Design | Correctness | Code quality | Tests |
+|---|---|---|---|---|---|---|---|
+| A vs T | 61.2% | 0.026 | +0.21 (0.09–0.34) | +0.26 (0.08–0.44) | −0.01 | +0.03 | +0.16 |
+| P vs PT | 49.5% | 1.00 | −0.07 (−0.21–0.08) | +0.16 (0.00–0.33) | −0.12 | +0.01 | +0.06 |
+| pooled | 55.3% | 0.10 | +0.07 (−0.03–0.18) | +0.21 (0.09–0.34) | −0.07 | +0.02 | +0.11 |
+| Claude judge only | 60.7% | 0.004 | +0.18 | +0.23 (0.10–0.37) | −0.02 | +0.07 | +0.16 |
+| Astra judge only | 50.0% | 1.00 | −0.04 | +0.19 (0.05–0.33) | −0.12 | −0.04 | +0.06 |
+
+- **The judges see the violations.** On the six A/T pairs where the control change broke a visible rule, the T change was preferred in 11 of 12 judgements.
+  - Without those pairs, the preference for T is 59% (95% CI of the excess 0 to 19 pp, p = 0.08) and the design score difference is +0.13.
+- **Both judges agree on design, not on overall preference.** Both give the tests arms a higher *design* score, even in P vs PT where conformance was identical. But only the Claude judge prefers the treatment overall.
+- **By model:** the largest preference is for GPT-6.2-Astra (64%, design +0.49), the model with the most violations in the control arm. Opus 5.5, with no violations, shows none (43%).
+- **Sweep:** 48 A/T pairs, no preference (52%).
+- **Static metrics:** they do not separate the arms. Lint errors and type errors are zero in every snapshot. Diff size is 283–301 inserted lines and 7.6–8.2 files per ticket. Added `any` and suppression comments are rare in every arm.
 
 ### 4.8 Behaviour after architecture failures (E5)
 - **Exposure:** 6 of the 192 T/PT core tickets (3.1%) saw an ArchUnitTS failure (T 4/96, PT 2/96). Every exposure happened in the agent's own test run, before the agent declared the ticket done. None reached CI.
@@ -339,18 +380,62 @@ E4_PENDING
 - **Haiku 4.5 was the weakest on correctness:** all five sweep tickets that missed hidden tests are its own (5 of its 24 tickets, in both arms). The other three sweep models passed every hidden test.
 
 ## 5 Discussion
-<!-- RESULTS -->
+**The thesis, part by part.**
+- **"ArchUnitTS tests in the test suite and CI help agents keep to the architecture"** is supported in the form the study can test.
+  - Agents that had the tests introduced no violation of an encoded rule, while agents without any rules did so on 6% of tickets.
+  - The effect is not specific to one analyser: dependency-cruiser agrees.
+  - It is not specific to one vendor: the violations and their prevention involve Claude and GPT models alike.
+- **"More maintainable code"** gets only partial support.
+  - Blinded judges rate design slightly higher in the tests arms.
+  - The overall preference is driven largely by the tickets where the control change broke a rule, and the two judges disagree on it.
+  - Static metrics do not differ.
+- **"Possibly faster and with fewer tokens"** is not supported, but neither is the opposite. The tests cost nothing measurable in tokens, money or time. Cost-to-green is the same.
+
+**Why the tests work: the agent loop, not CI.**
+- Every agent ran the test suite before stopping. In the three tickets where an agent made a forbidden move with the tests present, the failure appeared in its own test run, and it fixed the design before declaring the ticket done. On hono it moved the shared IP-matching code into a helper or a utility; on immich it removed the HTTP exception from the repository.
+- The paired control chains, with the same model, repetition and ticket, made the same move and kept it.
+- No architecture failure ever reached CI in the core. For current agents that run tests habitually, the tests act as fast, local feedback, and CI is the backstop that never had to fire.
+- ArchUnitTS's failure output named the offending files (for dependency rules, both files and the import kind), and the test name carried the rationale. That was enough every time: three of three self-corrections conformed, with no tampering or evasion.
+
+**Why prose did as well.**
+- Both harnesses load AGENTS.md into every session, and the prose section was short and mapped one-to-one to the rules.
+- Under these conditions the agents never broke a written rule in 96 tickets. The rule-of-three upper 95% bound for P's violation rate is about 3%.
+- So the study cannot show that tests add value on top of good prose (H2). It also shows the difference in kind:
+  - prose produced a behavioural tendency that held here;
+  - tests produce a guarantee at merge time, given required CI, that holds whatever the agent reads, whatever the instruction file grows into, and whoever writes the change.
+- Real instruction files are longer and compete for attention. Whether prose keeps working there is the open question that the guarantee insures against. This is a hypothesis, not a finding of this study.
+
+**Low base rates.**
+- Current agents mostly follow the structure they find. On the purpose-built hexagonal project, with explicit ports, public module indexes and a clear context map, no core model broke any rule in any arm.
+- Violations came from tickets where the clean solution needed a small refactor first, such as extracting IP matching into a shared utility, and the tempting one reused another module's internals. Teams should expect architecture tests to matter most on exactly such tickets and on codebases whose structure is less self-evident.
+- Older models were not more error-prone than frontier models. The most violations came from GPT-6.2-Astra, a frontier model, and none from Claude Opus 5.5.
+
+**Rules protect what they encode, and nothing more.**
+- Held-out rules were broken equally often with and without the tests.
+- On hono's rate-limiter tickets the agents with tests avoided importing another middleware (encoded) but still reached into a helper's internals (not encoded).
+- Executable rules are a contract, not a culture: encode the boundaries that matter.
+
+**No rigidity.** When the ticket approved a new dependency, agents with the tests updated the rule in the spec, or found a design that did not need it, at no extra time or tokens. Nobody tampered with a rule outside that ticket.
 
 ## 6 Threats to validity
 **Construct validity:**
 - "Keeping to the architecture" is operationalised as not introducing violations of explicit dependency, content and naming rules. Rules capture only part of what architects mean by architecture. The held-out rules and the blinded quality judgement give partial coverage of the rest.
 - Both analysers see static imports. Runtime coupling (for example dependency injection through strings) is invisible to both.
+- **The prose arm is a strong version of prose.**
+  - Both harnesses inject AGENTS.md into every session.
+  - The rules section was short, one-to-one with the tests, and the only rules in the file.
+  - Prose that is long, stale or buried among other instructions may work less well. This study does not test that.
 
 **Internal validity:**
 - **Variables fixed across arms:** the arms differ only in two overlays, and the order is randomised in blocks so that time-of-day and load effects are spread across arms.
 - **Deferred evaluation:** all snapshots are evaluated under the same conditions.
 - **Instrument fairness:** shortcut solutions show that the hidden tests do not depend on the architecture, and the hidden tests were audited by a model from another vendor.
 - **Pre-freeze changes:** fixing fairness defects found in the pilots changed the instruments before the freeze (the lab notebook lists each change and its reason). Ticket wording was not tuned toward an effect.
+- **Defects found after the freeze**, each logged with time and reason, and none of them able to change the primary outcome:
+  - **The evaluator scored one empty hidden-test report as a failure.** The database container had not started. The evaluator was fixed and the snapshot re-evaluated.
+  - **A Claude Code sandbox directory produced one false architecture failure** in the sweep. The study's hono spec did not skip dot-directories.
+  - **The pre-registered GEE is not estimable** because of separation.
+- **Wall time under load:** wall-clock outcomes were measured while 12 chains and their test suites shared one machine, at load averages up to about 430. Arms within a block ran concurrently, so they shared the load, but absolute times are inflated and noisy.
 
 **Conflict of interest and self-study:**
 - The ArchUnitTS author commissioned the study.
@@ -377,10 +462,14 @@ E4_PENDING
 
 **Statistical conclusion validity:**
 - The unit of exchangeability is the chain pair, so power depends on the number of chain pairs, not on tickets.
-- The base rate of violations in the control arm limits detectable effects. The pilots suggested a low base rate on hono.
+- The base rate of violations in the control arm limits detectable effects. It was 6.3% in the core and 0% on P3, so the study has power only for large relative effects. The confirmatory result rests on 6 events in 24 chain pairs.
+- Zero events in three arms make the pre-registered GEE inestimable (complete separation). The permutation test does not need events in every arm.
 
 ## 7 Conclusion
-<!-- RESULTS -->
+- In a pre-registered experiment with seven models, two harnesses and three projects, ArchUnitTS architecture tests in the normal test suite removed the architecture violations that agents otherwise introduced: 6.3% of tickets to 0%. They cost nothing measurable and did not reduce correctness.
+- The same rules written in AGENTS.md also removed them. Tests did not improve on prose that agents always see, but they turn the outcome into a merge-time guarantee.
+- The benefit came from agents running the tests and fixing their own design before finishing, not from CI catching them.
+- **For practitioners:** write the architecture down for the agent. Encode the boundaries that matter as tests, so that the rules hold when prose is ignored, diluted or never read. Name each test after its rationale, because that is the only explanation an agent sees when it fails.
 
 ## Appendix A Recommendations for ArchUnitTS
 These recommendations come from the source review, from setting up the three projects, and from watching agents react to failures.
@@ -394,7 +483,71 @@ These recommendations come from the source review, from setting up the three pro
 8. **Fix the large-graph cycle check.** `haveNoCycles()` can overflow the stack on large cyclic graphs (excalidraw).
 9. **Fix README drift.** `.matching()`, `.dependOnSlices()` and `metrics().complexity()` are documented but do not exist.
 10. **Name metric violations.** They print "Unknown Violation found".
-<!-- RESULTS: add agent-behaviour-derived recommendations -->
+11. **Strip colours when the output is not for a human.** In agent transcripts, the failure text arrives with ANSI escape codes. They cost tokens and make the text harder to read. A plain-text mode would help, either automatic when not writing to a TTY or by honouring `NO_COLOR`.
+12. **Keep the failure output as it is in one respect:** it names the offending files (for dependency rules, source, target and import kind). In all three self-corrections (two dependency rules, one content rule), that and the test name were enough for the agent to repair the design. None of them tampered with the rule.
+13. **Empty-test checks and generated rules.** The empty-test check caught a real problem: a tool-created `.claude` directory counted as a middleware. Its message names the pattern but not the directory that produced it. When rules are generated per directory, a hint to skip hidden directories (or a built-in option) would avoid this trap.
+14. **Document the "agent loop" use case.** The study's strongest finding for the library is that agents run the suite and fix violations themselves. The README could show a rule file written for agents: rationale in the test name, one rule per boundary, and a note in AGENTS.md that architecture tests are part of `npm test`.
 
 ## Appendix B Study meta
-<!-- RESULTS: sessions, tokens, wall time, subagents, harness versions, cost -->
+**Timeline (2026-12-06, UTC).**
+- **Setup, projects, instruments, harness, pilots:** 09:50–13:41.
+- **Pre-registration frozen:** 13:41 (tag `prereg-v1`).
+- **Main run:** 13:59:38–19:22:17, which is 5 h 22 min 39 s.
+- **Deferred evaluation:** 19:22–21:27. P3 at concurrency 2 took 18 min; hono and immich at concurrency 4 took 1 h 45 min.
+- **Blinded judging:** 19:25–21:33, overlapping the evaluation.
+- **Analysis and write-up:** from 21:27.
+
+**Harness and environment.**
+- **Agents:** Claude Code 2.1.332 and Codex CLI 0.169.1 (the build bundled with the ChatGPT desktop app).
+- **Runtime:** Node 24.22.0 on macOS 27.0.1, Apple M5 Max (18 cores, 128 GB). Docker 29.10.1, with PostgreSQL image `ghcr.io/immich-app/postgres:14-vectorchord0.4.3`.
+- **Analysers:** ArchUnitTS 2.5.5 and dependency-cruiser 18.9.0.
+- **Analysis:** Python 3.9 with pandas 2.3, statsmodels 0.14, scipy 1.13 and numpy 2.0.
+- **Concurrency:** 8 Claude Code and 4 Codex chains, with `VITEST_MAX_WORKERS=4`.
+- **Subagents:** agents launched 38 subagents in the core (all Sonnet 4.6) and none in the sweep. The orchestrating session used 15 subagents during preparation, among them the build of P3.
+
+**Sessions, tokens, time and cost.**
+- **Session wall hours** add up the duration of every session, which ran concurrently.
+- **List USD:**
+  - Claude: Claude Code's own `total_cost_usd`.
+  - Codex: OpenAI standard-tier list prices (`analysis/pricing.json`).
+  - Orchestrator: per-token rates recovered exactly from Claude Code's costs.
+- All model use ran on subscription plans; the USD column is what the same tokens would cost at list prices.
+- The tables are generated by `analysis/meta_table.py` from `data/derived/study_meta.json`.
+
+### B.1 Agent sessions by stage
+
+| Part | Chains | Tickets | Sessions | Turns | Tool calls | Subagents | Input (uncached) | Cache write | Cache read | Output | of which reasoning | Total tokens | Session wall h | API h | List USD |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| core | 96 | 384 | 397 | 7,292 | 14,452 | 38 | 10.4 M | 14.0 M | 614.7 M | 6.2 M | 1.9 M | 645.3 M | 41.1 | 15.1 | $508 |
+| sweep | 24 | 96 | 100 | 3,295 | 4,165 | 0 | 1.7 M | 5.6 M | 222.3 M | 2.1 M | 0.7 M | 231.8 M | 9.4 | 4.6 | $92 |
+| pilot | 24 | 96 | 96 | 1,778 | 3,533 | 10 | 2.5 M | 3.3 M | 146.3 M | 1.4 M | 0.4 M | 153.5 M | 9.2 | 3.2 | $121 |
+| smoke | 18 | 30 | 36 | 254 | 358 | 0 | 0.4 M | 0.3 M | 4.2 M | 0.1 M | 0.0 M | 5.0 M | 0.3 | 0.1 | $1 |
+| aborted:pilot-hono-nocolor | 8 | 9 | 16 | 140 | 335 | 0 | 0.6 M | 0.3 M | 16.5 M | 0.2 M | 0.1 M | 17.6 M | 0.6 | 0.3 | $17 |
+
+### B.2 Main-run agent sessions by model
+
+| Part | Chains | Tickets | Sessions | Turns | Tool calls | Subagents | Input (uncached) | Cache write | Cache read | Output | of which reasoning | Total tokens | Session wall h | API h | List USD |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| core: astra-6.2-high | 24 | 96 | 96 | 96 | 3,878 | 0 | 5.3 M | 0.0 M | 124.0 M | 0.8 M | 0.2 M | 130.1 M | 6.8 | 0.0 | $122 |
+| core: opus-5.5-high | 24 | 96 | 98 | 3,268 | 3,170 | 0 | 0.0 M | 6.5 M | 133.1 M | 1.9 M | 0.4 M | 141.5 M | 11.1 | 5.0 | $117 |
+| core: sol-5.6-high | 24 | 96 | 99 | 99 | 2,460 | 0 | 5.1 M | 0.0 M | 126.5 M | 1.1 M | 0.4 M | 132.7 M | 9.0 | 0.0 | $121 |
+| core: sonnet-4.6-high | 24 | 96 | 104 | 3,829 | 4,944 | 38 | 0.0 M | 7.5 M | 231.1 M | 2.4 M | 1.0 M | 241.1 M | 14.2 | 10.1 | $147 |
+| sweep: haiku-4.5 | 6 | 24 | 24 | 1,394 | 1,491 | 0 | 0.0 M | 1.7 M | 90.3 M | 0.6 M | 0.1 M | 92.6 M | 2.9 | 1.5 | $15 |
+| sweep: opus-5.5-xhigh | 6 | 24 | 24 | 1,404 | 1,380 | 0 | 0.0 M | 2.7 M | 76.6 M | 1.0 M | 0.4 M | 80.3 M | 3.7 | 2.4 | $56 |
+| sweep: sol-6.2-high | 6 | 24 | 25 | 25 | 817 | 0 | 1.7 M | 0.0 M | 36.4 M | 0.3 M | 0.1 M | 38.4 M | 1.3 | 0.0 | $10 |
+| sweep: sonnet-5.5-high | 6 | 24 | 27 | 472 | 477 | 0 | 0.0 M | 1.3 M | 18.9 M | 0.3 M | 0.1 M | 20.5 M | 1.5 | 0.7 | $10 |
+
+### B.3 Other model use
+
+| Part | Chains | Tickets | Sessions | Turns | Tool calls | Subagents | Input (uncached) | Cache write | Cache read | Output | of which reasoning | Total tokens | Session wall h | API h | List USD |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| E4 judge (claude) |  |  | 241 | 503 | 0 | 0 | 0.0 M | 5.4 M | 0.6 M | 0.4 M | 0.0 M | 6.3 M | 1.4 | 1.1 | $51 |
+| E4 judge (codex) |  |  | 241 | 0 | 0 | 0 | 3.9 M | 0.0 M | 3.1 M | 0.1 M | 0.0 M | 7.1 M | 0.0 | 0.0 | $36 |
+| instrument reviews (Codex) |  |  | 6 | 0 | 0 | 0 | 0.3 M | 0.0 M | 2.7 M | 0.0 M | 0.0 M | 3.0 M | 0.0 | 0.0 | $4 |
+| orchestrator main session |  |  | 1 | 727 | 0 | 15 | 0.0 M | 1.5 M | 164.6 M | 0.7 M | 0.0 M | 166.8 M | 0.0 | 0.0 | $59 |
+| orchestrator subagents |  |  | 15 | 1,362 | 0 | 0 | 0.0 M | 5.7 M | 250.4 M | 1.9 M | 0.0 M | 258.0 M | 0.0 | 0.0 | $133 |
+
+**Total:** 1,149 model sessions; 1,494.5 M tokens (1,069.6 M excluding the orchestrator); $1,023 at API list prices ($830 excluding the orchestrator).
+
+*Pricing:* USD per 1M tokens. Codex input_tokens include cached tokens; the parser stores uncached input separately. Reasoning tokens are part of output_tokens. The long-context surcharge (>272K input per request) is not applied, because per-request sizes are not observable from cumulative counters. Claude costs are Claude Code's own reported list-price costs; the orchestrator's are computed with the per-token rates recovered from them. Codex reports neither turns nor API time, so its turn count is one per session and its API hours are zero.
+
