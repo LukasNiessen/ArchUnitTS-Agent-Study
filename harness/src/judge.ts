@@ -120,7 +120,7 @@ export function buildPrompt(pair: JudgePair, xIs: 'control' | 'treatment'): stri
 	const pdir = join(PAPER_ROOT, 'projects', pair.project);
 	const ticket = readFileSync(join(pdir, project.tickets[pair.ticketIndex - 1]!.file), 'utf8');
 	// the team's documentation incl. the intended architecture (prose variant), identical for both changes
-	const docs = readFileSync(join(pdir, project.overlays.prose, 'AGENTS.md'), 'utf8');
+	const docs = readFileSync(join(project.overlays.prose, 'AGENTS.md'), 'utf8');
 	const spec = project.archSpecDir ?? 'test/architecture';
 	const x = blindDiff(diffFor(pair[xIs].runId, pair.ticketIndex) ?? '', spec).text;
 	const y = blindDiff(diffFor(pair[xIs === 'control' ? 'treatment' : 'control'].runId, pair.ticketIndex) ?? '', spec).text;

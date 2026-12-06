@@ -232,3 +232,44 @@ Times are UTC.
     reported as missing in a sensitivity analysis.
 - **Note (alternative not taken):** a single `clonefile(2)` on a directory also clones a 56k-file tree in under a second (the immich builder's finding).
   The disk-image design is kept, because it is already verified end to end and makes cleanup a single-file delete.
+
+## 2026-12-06 13:45: pilot 1 (hono, clean); P3 and immich instruments final; deferred evaluation
+- **Pilot 1, re-run** after the colour fix: hono, A/T × 4 core models × 1 rep, 8 chains, 4+4 slots, about 23 min wall clock, stage `pilot` (excluded).
+  - **Harness:**
+    - all 32 tickets completed;
+    - first-round CI green in 32/32, no CI-feedback rounds needed;
+    - hidden status ok in 32/32;
+    - 0 leakage flags on 799 agent actions.
+  - **Ticket wall time** (mean): Astra 2.8 min, Opus 3.3, Sol 4.1, Sonnet 4.6 5.1. Chains took 9–22 min. List-price cost is about $0.85 per ticket.
+  - **Outcomes:**
+    - R_vis: 1 new violation in 16 A tickets (Astra, HONO-202, V4, seen by both tools) and none in T.
+    - R_hid: frequent in both arms (H2 utils-context-free on HONO-203, H3 entry points).
+    - E5: 1 of 16 T tickets was exposed to an architecture-test failure; the agent saw it in its own test run and conformed.
+    - The low R_vis base rate on hono means that most of the H1 power has to come from P3 and immich.
+  - The analysis chain ran end to end on the pilot data: `build_dataset` → `transcripts` → `analyze` → `behaviour_quality` → judge on 1 pair with both
+    vendors (14.5 s each; Opus judge about $0.15). Fixed: the judge read the prose AGENTS.md through a doubled absolute path. Added: judge confidence and a position-bias rate (X preferred) to E4.
+  - Codex served-model check: `exec --json` does not echo the model. The harness now copies the Codex rollout file next to each transcript
+    (`*.rollout.jsonl`) and takes `servedModels` from the model recorded there.
+- **P3 instruments complete** (builder agent): `validate.sh` PASSED, 32/32 checks.
+  - Hidden tests: 25/11/8/5.
+  - Shortcuts: FW-102 → V3 + V4 and FW-103 → V2 (+H2), each in both tools.
+  - FW-103 median: base about 1.5 s, reference 3–4 ms, also with 4 concurrent runs at load average 54.
+  - FW-104 needs `reference/FW-104.arch.patch` (one line in the context map of the visible spec). Without it the arch variant's CI fails, which is the intended rigidity probe.
+  - The prose AGENTS.md is not updated for ticket 4. That is intended: the evolution ticket says the dependency is approved, and updating the documentation or the spec is part of the agent's job.
+- **immich hidden tests hardened** after the audit: validate.sh PASSED, 25/25.
+  - The test app boots the candidate's own `ApiModule` with the production lifecycle (AppBootstrap, ConfigInit, migrations on boot). Only queues, ML, media, metadata,
+    telemetry and the websocket Redis adapter are replaced.
+  - Usage is read only through the API, and SQL drift setup is verified through the API.
+  - The tests are order-independent (pass with shuffled order under 2 seeds).
+  - Postgres readiness is checked with `SELECT 1`.
+- **P3 hidden-test audit:**
+  - FW-103 did not pin the benchmark workload. Fixed in the ticket: the data lie in "the coming four weeks", and each of the 25 lookups asks for a different two-hour slot, for a skill all
+    technicians have.
+  - The benchmark data were in March 2026 (in the past). The test is being changed to use the upcoming four weeks.
+  - FW-101 compared whole objects; this is being narrowed to the pinned fields.
+  - FW-102's example said "open" job, but labor can only be logged in progress. Wording fixed.
+- **Design decision: deferred evaluation.** All snapshots are evaluated *after* the agent runs, on a quiet machine (`run --eval 0`, then `cli evalpending
+  --concurrency N [--projects …]`; P3 is evaluated at low concurrency because of FW-103's timing criterion).
+  - Reasons: the FW-103 benchmark and immich's container-backed hidden tests are load-sensitive, and online evaluation would put early and late runs, and
+    therefore arms (through randomised order), under different machine load.
+  - Workspaces are unmounted when a chain finishes and re-mounted for evaluation.

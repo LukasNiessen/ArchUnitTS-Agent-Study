@@ -189,6 +189,8 @@ export async function runChain(spec: RunSpec, enqueueEval: (job: EvalJob) => voi
 	state.status = 'done';
 	state.finishedAt = new Date().toISOString();
 	saveState(state);
+	// Unmount now (also force-closes anything an agent left running); evaluateChain re-attaches the image.
+	await releaseWorkspace(state.workspace);
 	// Evaluate after the agent work is over, in the workspace itself (no clones, no leakage risk: no agent runs here any more).
 	enqueueEval(() => evaluateChain(spec));
 	return state;

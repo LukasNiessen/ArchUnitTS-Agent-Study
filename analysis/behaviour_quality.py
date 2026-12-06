@@ -101,6 +101,9 @@ def quality():
         pref = {"treatment": 1.0, "control": 0.0, "tie": 0.5}[j["preferredArmRole"]]
         row = {k: j[k] for k in ["pairId", "project", "model", "rep", "ticketIndex", "contrast", "judge", "xIs"]}
         row["pref_treatment"] = pref
+        row["confidence"] = (j.get("raw") or {}).get("confidence")
+        # position check: was the change shown as X preferred? (ties 0.5)
+        row["pref_x"] = {"X": 1.0, "Y": 0.0, "tie": 0.5}.get((j.get("raw") or {}).get("preferred"), None)
         for dim in ["correctness", "design", "code_quality", "tests", "overall"]:
             row[f"d_{dim}"] = j["scoresByRole"]["treatment"][dim] - j["scoresByRole"]["control"][dim]
         rows.append(row)
@@ -123,7 +126,9 @@ def quality():
     if {"claude", "codex"} <= set(piv.columns):
         out["kappa_preference"] = kappa(piv["claude"].tolist(), piv["codex"].tolist())
         out["raw_agreement"] = float((piv["claude"] == piv["codex"]).mean())
-    # position bias check: how often X was preferred
+    # position bias check: how often the change shown first (X) was preferred, per judge (0.5 = no position bias)
+    out["pref_x_by_judge"] = q.groupby("judge")["pref_x"].mean().to_dict()
+    out["mean_confidence_by_judge"] = q.groupby("judge")["confidence"].mean().to_dict()
     return out
 
 

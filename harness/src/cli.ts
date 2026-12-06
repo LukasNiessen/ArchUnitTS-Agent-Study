@@ -79,13 +79,34 @@ async function main() {
 		return;
 	}
 	if (cmd === 'evalpending') {
-		const runs = name.split(',').flatMap((p) => loadPlan(p));
-		for (const r of runs) {
-			const s = loadState(r);
-			if (!s.workspace || !s.tickets.some((t) => t.status === 'done')) continue;
-			log(`evalpending ${r.runId}`);
-			await evaluateChain(r);
-		}
+		// Evaluate every finished chain snapshot that has no eval.json yet: `--concurrency N` chains at a time,
+		// optionally only `--projects a,b`. Used for deferred evaluation after the agent runs (quiet machine).
+		const only = flag(rest, 'projects', '');
+		const runs = name
+			.split(',')
+			.flatMap((p) => loadPlan(p))
+			.filter((r) => !only || only.split(',').includes(r.project))
+			.filter((r) => {
+				const s = loadState(r);
+				return s.workspace && s.tickets.some((t) => t.status === 'done' && !existsSync(join(runDir(r.runId), `t${t.index}`, 'eval', 'eval.json')));
+			});
+		const conc = Number(flag(rest, 'concurrency', '1'));
+		setLogFile(join(DATA_ROOT, 'logs', `evalpending-${new Date().toISOString().replace(/[:.]/g, '-')}.log`));
+		log(`evalpending: ${runs.length} chains, concurrency ${conc}`);
+		let next = 0;
+		await Promise.all(
+			Array.from({ length: conc }, async () => {
+				while (next < runs.length) {
+					const r = runs[next++]!;
+					try {
+						await evaluateChain(r);
+					} catch (e) {
+						log(`evalpending ERROR ${r.runId}: ${String((e as Error)?.message ?? e).slice(0, 300)}`);
+					}
+				}
+			}),
+		);
+		log('evalpending: done');
 		return;
 	}
 	if (cmd === 'prewarm') {

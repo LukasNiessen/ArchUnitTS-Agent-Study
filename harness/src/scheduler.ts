@@ -70,7 +70,8 @@ export async function runSchedule(runs: RunSpec[], opts: SchedulerOptions): Prom
 				const spec = pending.splice(idx, 1)[0];
 				active[h]++;
 				log(`start ${spec.runId} (${h} active=${active[h]})`);
-				runChain(spec, (job) => evalQ.push(job))
+				// evalSlots = 0: evaluation is deferred to `cli evalpending` (run after all agent work, on a quiet machine)
+				runChain(spec, opts.evalSlots > 0 ? (job) => evalQ.push(job) : () => {})
 					.then(() => {
 						log(`finished ${spec.runId}`);
 						backoff[h] = 5 * 60_000;
