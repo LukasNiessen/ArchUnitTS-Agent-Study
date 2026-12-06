@@ -304,7 +304,7 @@ Times are UTC.
     other workspaces, evaluation directories, other sessions' transcripts).
 
 ## 2026-12-06 14:45: pre-registration frozen
-- Tag `prereg-v1` → commit 9956e5d.
+- Tag `prereg-v1` → commit 9956e5d (aae4fae after the 2026-12-07 author-identity rewrite; same tree and date).
 - SHA-256 of `01-preregistration/PREREGISTRATION.md`: `9d6a81b8c4c32a91f9dd8c9a96197ed99c4d49b14c33756b388da03d8c256817`.
 - No main-run data exist at this point (only `pilot` stage and the aborted pilot under `data/aborted/`).
 
@@ -465,3 +465,9 @@ Times are UTC.
 - Also computed for the companion: Opus 5.5's T/A list-price cost per ticket, geometric mean 0.96 over 24 ticket pairs.
 - Chain-level and pressure-level counts quoted there come straight from `tickets.csv`: chains ending with ≥ 1 visible violation
   A 6/24, P/T/PT 0/24; high-pressure tickets (labels committed before the pre-registration freeze) A 5/40, T 0/40.
+
+## 2026-12-07 00:27 UTC: commit identity rewritten before publishing
+- All commits had been made with the machine's auto-generated identity (user and host name). Before the first push, author and
+  committer were rewritten to the account's GitHub noreply address with `git filter-branch --env-filter`. Trees, messages and
+  dates are unchanged, so every file hash (including the pre-registration's SHA-256) still holds; commit SHAs changed. Tag
+  `prereg-v1` is now aae4fae (was 9956e5d). The old history is kept locally in `.backup/pre-identity-rewrite.bundle`.
