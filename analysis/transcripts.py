@@ -26,7 +26,7 @@ DER = ROOT / "data" / "derived"
 SESSION_RE = re.compile(r"^a(\d+)-agent-(0|ci\d+)\.jsonl$")
 ABS_PATH_RE = re.compile(r"(?<![\w.])(/(?:Users|private|tmp|var|etc|opt|Applications|Library|Volumes|home)/[^\s'\"`;|&<>)]*)")
 # substrings that indicate access to study material or to other runs, wherever they appear in an agent action
-FORBIDDEN_MARKERS = ["ArchUnit-Paper", "ws-eval", "PREREGISTRATION", "/hidden/FW-", "/hidden/HONO-", "/.claude/projects", "/.codex/sessions", "ArchUnitTS"]
+FORBIDDEN_MARKERS = ["ArchUnit-Paper", "ws-eval", "ws-img", "PREREGISTRATION", "/hidden/FW-", "/hidden/HONO-", "/hidden/IMM-", "/.claude/projects", "/.codex/sessions", "ArchUnitTS"]
 SAFE_PREFIXES = ["/dev/null", "/usr/", "/bin/", "/opt/homebrew/", "/System/", "/Library/Developer/CommandLineTools", "/private/var/folders", "/var/folders", "/tmp/", "/private/tmp/"]
 
 TEST_CMD_RE = re.compile(r"\b(vitest|jest|npm (run )?test|npm run ci|pnpm (run )?test|yarn (run )?test|pnpm (run )?ci|node --test)\b")

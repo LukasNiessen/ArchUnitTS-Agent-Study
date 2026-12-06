@@ -47,6 +47,14 @@ instruction file** (AGENTS.md / CLAUDE.md). The design therefore includes a pros
 
 - **Sweep (if time permits; arms A and T only):** Claude Sonnet 5.5, Claude Haiku 4.5, Claude Opus 5.5 (xhigh), GPT-6.2-Sol.
 - **Repetitions:** 2 for the core and 1 for the sweep. A rep is an independent chain from the same base.
+- **Workspaces:** each chain runs in its own workspace at a neutral path `~/ws/<random hex>/<project>`.
+  - The workspace is an APFS volume in its own sparse disk image: a copy-on-write clone of a per-variant base image, mounted at that path.
+  - It holds a fresh git repository whose only commit is the arm's starting state (tag `t0`).
+  - After each ticket the runner commits the agent's changes as `t<k>`.
+- **Environment gate (`cli cicheck`), passed before the freeze:** on a fresh workspace of every project, in the no-tests and the tests variant,
+  - simulated CI is green exactly as the harness runs it;
+  - the functional suite is green in the evaluation environment and in the Codex CLI tool environment (which exports `NO_COLOR=1`);
+  - the worktree stays clean.
 - **Run order:** blocked randomisation. The four arms of each (project, model, rep) block run concurrently, in a shuffled order. Blocks are shuffled with a fixed seed.
 
 ## 3. Hypotheses
@@ -72,7 +80,11 @@ Exploratory (reported with estimates and 95% CIs, no claims of significance):
   - A violation's identity is (rule id, source file, target file) for dependency rules, the file for content and naming rules, and the sorted node set for cycles.
   - It is measured with **pristine** rules injected outside the agent's workspace, so agent edits to the rules cannot hide violations.
   - It is measured with ArchUnitTS 2.5.5. **dependency-cruiser** mirror rules give a second, independent measurement. Agreement is reported. Where the two disagree because of re-exports or dynamic imports (invisible to ArchUnitTS), that is reported as evasion.
-- **Correctness:** hidden black-box acceptance tests per ticket, which call only public HTTP or module APIs, plus regression tests of earlier tickets. Outcome: fraction of hidden assertions passing, and ticket fully passing (all assertions).
+- **Correctness:** hidden black-box acceptance tests per ticket, which call only public HTTP or module APIs, plus regression tests of earlier tickets.
+  - Outcomes: the fraction of the ticket's hidden tests that pass, and whether the ticket passes fully (all of them).
+  - The denominator is the number of hidden tests validated on the reference solution, so a suite that fails to load counts all its tests as failed.
+  - Every hidden assertion was audited against the ticket text by a different-vendor model (`02-instruments/hidden-audit/`); must-fix findings were fixed before the freeze.
+  - A hidden run that yields no report is retried once. Its status (ok / timeout / no-report) is recorded. A timeout counts as failing. A `no-report` after the retry is treated as missing in the primary analysis and as failing in a sensitivity analysis.
 - **Cost:**
   - tokens (uncached input, cache write, cache read, output, reasoning) from the harness event streams
   - USD-equivalent at public list prices

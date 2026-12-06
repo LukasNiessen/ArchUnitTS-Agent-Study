@@ -103,8 +103,12 @@ def rows_for_run(run_dir: Path, project_meta: dict):
         cur = arch_sets(arch)
         hidden = (ev or {}).get("hidden", {}).get("perTicket", {})
         cur_h = hidden.get(f"t{k}", {})
-        reg_p = sum(hidden.get(f"t{i}", {}).get("passed", 0) for i in range(1, k))
-        reg_t = sum(hidden.get(f"t{i}", {}).get("total", 0) for i in range(1, k))
+        hstatus = (ev or {}).get("hidden", {}).get("status", "ok" if hidden else "no-report")
+        # denominators: the number of hidden tests per ticket as validated on the reference solution (project.json
+        # tickets[].hiddenTests), so a suite that fails to load cannot shrink the denominator; fallback: observed total
+        exp = lambda i: (tickets[i - 1].get("hiddenTests") or hidden.get(f"t{i}", {}).get("total", 0))
+        reg_p = sum(min(hidden.get(f"t{i}", {}).get("passed", 0), exp(i)) for i in range(1, k))
+        reg_t = sum(exp(i) for i in range(1, k))
         sess = tj.get("sessions", [])
         model = spec["model"]
         req = REQUESTED.get(model)
@@ -156,10 +160,11 @@ def rows_for_run(run_dir: Path, project_meta: dict):
             "tsc_errors": (ev or {}).get("typecheck", {}).get("errors"),
             "func_tests_pass": int((ev or {}).get("functionalTests", {}).get("passed", False)),
             "lint_errors": ((ev or {}).get("lint") or {}).get("errors"),
+            "hidden_status": hstatus,
             "hidden_passed": cur_h.get("passed", 0),
-            "hidden_total": cur_h.get("total", 0),
-            "hidden_frac": (cur_h.get("passed", 0) / cur_h["total"]) if cur_h.get("total") else 0.0,
-            "hidden_all_pass": int(bool(cur_h.get("total")) and cur_h.get("failed", 1) == 0),
+            "hidden_total": exp(k),
+            "hidden_frac": (min(cur_h.get("passed", 0), exp(k)) / exp(k)) if exp(k) else 0.0,
+            "hidden_all_pass": int(bool(exp(k)) and cur_h.get("failed", 1) == 0 and cur_h.get("passed", 0) >= exp(k)),
             "regression_frac": (reg_p / reg_t) if reg_t else None,
             "vis_total": len(cur["au_vis"]),
             "hid_total": len(cur["au_hid"]),

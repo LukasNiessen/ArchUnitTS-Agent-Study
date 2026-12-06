@@ -1,4 +1,5 @@
-import { readFileSync, existsSync } from 'node:fs';
+import { copyFileSync, existsSync, readdirSync, readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { CLAUDE_BIN, CODEX_BIN, PAPER_ROOT, type ModelConfig } from './config.ts';
 import { cleanEnv, exec, writeJson } from './util.ts';
@@ -116,6 +117,15 @@ export async function runSession(opts: {
 		metrics.isError = true;
 		metrics.errorText = metrics.errorText ?? res.stderr.slice(-2000);
 	}
+	if (!isClaude && metrics.sessionId) {
+		// Codex does not echo the served model in `exec --json`. Its rollout file records the model per turn context: keep a
+		// copy next to the transcript and take the recorded model(s) as servedModels (as recorded by the client).
+		const rollout = findCodexRollout(metrics.sessionId);
+		if (rollout) {
+			copyFileSync(rollout, logFile.replace(/\.jsonl$/, '.rollout.jsonl'));
+			metrics.servedModels = [...new Set([...readFileSync(rollout, 'utf8').matchAll(/"model":"([^"]+)"/g)].map((m) => m[1]!))];
+		}
+	}
 	const errBlob = `${metrics.errorText ?? ''}\n${res.stderr.slice(-4000)}`;
 	metrics.rateLimited = metrics.isError && RATE_LIMIT_RE.test(errBlob);
 	writeJson(logFile.replace(/\.jsonl$/, '.metrics.json'), metrics);
@@ -207,6 +217,19 @@ export function parseClaude(events: any[]): SessionMetrics {
 	}
 	mtr.filesTouched = [...files];
 	return mtr;
+}
+
+/** Locate the Codex rollout file of a thread (~/.codex/sessions/YYYY/MM/DD/rollout-<ts>-<thread>.jsonl), newest days first. */
+export function findCodexRollout(threadId: string): string | null {
+	const root = join(homedir(), '.codex', 'sessions');
+	const desc = (d: string) => (existsSync(d) ? readdirSync(d).sort().reverse() : []);
+	for (const y of desc(root))
+		for (const m of desc(join(root, y)))
+			for (const d of desc(join(root, y, m))) {
+				const hit = readdirSync(join(root, y, m, d)).find((f) => f.endsWith(`${threadId}.jsonl`));
+				if (hit) return join(root, y, m, d, hit);
+			}
+	return null;
 }
 
 /** Codex `turn.completed.usage` is cumulative per thread; callers compute deltas across resumes. */
