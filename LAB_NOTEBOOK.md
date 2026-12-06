@@ -428,3 +428,12 @@ Times are UTC.
   - P vs A with the primary method (sign-flip on chain pairs, uncorrected): the same 6/96 vs 0/96, p = 0.015. Prose alone removed the
     violations just as tests did.
   - Ticket-level one-sided Fisher exact tests (they ignore clustering, so they are a model-free cross-check only).
+
+## 2026-12-06 21:50 UTC: final leakage review and exclusions
+- Leakage scan over all 480 main-run tickets (18,660 agent actions): 47 flags in 15 chains. **No exclusion.**
+  - 42 are environment probing on immich: Astra (37) and GPT-6.2-Sol (5) looking for PostgreSQL, Docker or pglite so they could run the
+    database-backed specs.
+  - 2 are `cd` into the agent's own volume root (`~/ws/<own hex>`; Sonnet 5.5).
+  - 3 are hallucinated paths that do not exist (Sonnet 4.6 ×2, Haiku 4.5 ×1).
+  - No action references the study repository, hidden tests, evaluation or image directories, another workspace, or session storage.
+- Served-model check: every session served the requested model, so 0 exclusions. Infrastructure errors: 0. Agent timeouts: 0.
