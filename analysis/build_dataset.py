@@ -25,6 +25,19 @@ MODEL_META = {
     "haiku-5.5": ("anthropic", "small"),
     "luna-6": ("openai", "small"),
 }
+PRICING = json.loads((ROOT / "analysis" / "pricing.json").read_text())
+CODEX_MODEL = {"astra-6.2-high": "gpt-6.2-astra", "sol-5.6-high": "gpt-5.6-sol", "sol-6.2-high": "gpt-6.2-sol", "luna-6": "gpt-6-luna"}
+
+
+def usd_list(model_key: str, tok: dict, reported):
+    """List-price USD: Claude Code's own figure for Claude, computed from token counts for Codex."""
+    m = CODEX_MODEL.get(model_key)
+    if m is None:
+        return reported
+    p = PRICING["openai"][m]
+    return (tok.get("input", 0) * p["input"] + tok.get("cacheRead", 0) * p["cached"] + tok.get("output", 0) * p["output"]) / 1e6
+
+
 REQUESTED = {
     "opus-5.5-high": "claude-opus-5-5",
     "sonnet-4.6-high": "claude-sonnet-4-6",
@@ -133,6 +146,7 @@ def rows_for_run(run_dir: Path, project_meta: dict):
             "tok_output": tok.get("output", 0),
             "tok_reasoning": tok.get("reasoning", 0),
             "reported_cost_usd": tj.get("reportedCostUsd"),
+            "usd_list": usd_list(model, tok, tj.get("reportedCostUsd")),
             "turns": sum((s.get("turns") or 0) for s in sess),
             "tool_calls": tool_calls,
             "subagents": sum(s.get("subagents", 0) for s in sess),

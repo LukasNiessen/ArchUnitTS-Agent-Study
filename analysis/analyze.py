@@ -162,7 +162,7 @@ def main():
     ex["tool_agreement_vis_any"] = float((ag["vis_new_any"] == ag["dc_vis_new_any"]).mean()) if len(ag) else None
     # E2 cost ratios (tests vs no tests), per ticket
     cost = {}
-    for col in ["tok_total", "tok_output", "wall_min", "agent_wall_min", "turns", "tool_calls", "ci_rounds"]:
+    for col in ["tok_total", "tok_output", "usd_list", "wall_min", "agent_wall_min", "turns", "tool_calls", "ci_rounds"]:
         r = {}
         for c, t in [("A", "T"), ("P", "PT"), ("A", "P")]:
             cm = chain_means(df, col)
