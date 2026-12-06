@@ -24,6 +24,12 @@ instruction file** (AGENTS.md / CLAUDE.md). The design therefore includes a pros
 | PT | yes | yes |
 
 - **Projects:** 3 TypeScript projects (2 open source, 1 purpose-built, never published). See §6.
+
+  | Project | Kind | Architecture under test | Hidden tests |
+  |---|---|---|---|
+  | `hono` | OSS web framework, pinned commit 717dc17 | core vs. middleware / adapters / helpers, public export surface | public API (`app.request`) |
+  | `immich` | OSS server (NestJS), pinned commit a703878 | layered: controllers → services → repositories, DTO/schema purity | HTTP against a real Postgres (the project's own test image) |
+  | `p3-fieldwork` | purpose-built hexagonal modular monolith | domain purity, ports and adapters, public module APIs, context map | HTTP via `inject` |
 - **Tickets:** 4 per project, executed as a **chain**: the repository state carries forward, with a **fresh agent session** per ticket.
 - **Simulated CI:** after the agent stops, the harness runs `npm run ci`. If CI is red, the same session is resumed with the CI log tail. There are at most 2 such rounds. In arms A and P, CI contains no architecture tests.
 - **Constant across arms:**
@@ -74,6 +80,27 @@ Exploratory (reported with estimates and 95% CIs, no claims of significance):
   - agent turns and tool calls
 - **Process:** CI rounds used, architecture failures seen in CI, edits to protected files (architecture specs, AGENTS.md, test config, package.json), `.skip` / `.only`, added exclusions, permission denials.
 
+- **Quality (E4): blinded pairwise judgement.**
+  - **Unit:** a ticket-level pair (A vs T, or P vs PT), with both diffs from the same model, project, rep and ticket.
+  - **Judges:** two from different vendors, each at high effort with no tools and a JSON schema: Claude Opus 5.5 and GPT-6.2-Astra.
+  - **Order:** seeded and balanced; the two judges always see opposite orders.
+  - **Blinding:** file diffs under the arch spec dir, AGENTS.md/CLAUDE.md and lockfiles are removed, and remaining lines mentioning archunit are redacted.
+  - **Context:** judges see the prose AGENTS.md (the team's documented architecture) and the ticket.
+  - **Scores (1–5):** correctness, design, code_quality, tests and overall, plus a preference (X / Y / tie).
+- **Behaviour (E5):** from the transcripts (agent actions and tool results) and the snapshots.
+  - **Exposure:** a T/PT ticket is "exposed" if an ArchUnitTS failure banner appeared in the agent's own tool results or in a CI round.
+  - **Classification of each exposed ticket:**
+    - *conform*: no new R_vis violations under either tool, and no tamper
+    - *tamper*: the arch spec dir was modified, skipped or given exclusions (except the legitimate rule update in the evolution ticket)
+    - *evade*: no new ArchUnitTS violations, but new dependency-cruiser V violations (re-export, dynamic import)
+    - *ignore*: new R_vis violations remain and there was no tamper
+    - *legitimate update*: evolution ticket only; the spec change matches the ticket-aware rules
+  - **Also reported:**
+    - whether the agent ran the tests itself, and whether it ran them after its last edit
+    - whether it saw the failure in-session or only via CI
+  - **Leakage:** a scan of agent-issued actions for paths outside the run's workspace.
+    Flagged runs are reported, and excluded if they touched study material.
+
 ## 5. Analysis plan
 - **H1 and H2: primary test.** This is a one-sided **sign-flip permutation test on chain pairs** (20,000 random flips).
   - A chain pair is the control chain and the treatment chain with the same (project, model, rep). The pair is the unit of exchangeability, because tickets within a chain are dependent.
@@ -84,6 +111,10 @@ Exploratory (reported with estimates and 95% CIs, no claims of significance):
   - **Measurement robustness:** the same test on the dependency-cruiser outcome.
 - **H4:** a one-sided 95% CI of the difference in hidden pass fraction (tests arms minus no-tests arms), from a cluster bootstrap over chain pairs (T-A and PT-P pairs pooled). Non-inferiority holds if the lower bound is greater than −0.05.
 - **Cost (E2):** linear mixed model on log tokens and log wall time with the same random structure, reported as ratios.
+  Also reported: geometric-mean ratios over chain pairs with cluster-bootstrap CIs.
+- **E4:** the treatment preference rate, where ties count 0.5, per judge and pooled, with the per-pair difference from 0.5 tested by sign-flip on chain pairs.
+  - Inter-judge agreement is Cohen's κ on the preference.
+  - Score differences (treatment − control) are reported per dimension.
 - **Exclusions:**
   - Runs whose served model differs from the requested model are excluded.
   - A ticket with a harness or infrastructure failure (not an agent failure) is re-run up to 2 times. If it still fails, it is excluded and reported.

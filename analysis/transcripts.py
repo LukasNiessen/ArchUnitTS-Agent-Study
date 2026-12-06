@@ -33,6 +33,7 @@ TEST_CMD_RE = re.compile(r"\b(vitest|jest|npm (run )?test|npm run ci|pnpm (run )
 ARCH_CMD_RE = re.compile(r"test/architecture|architecture\.(test|spec)|arch(itecture)?[-_ ]?test", re.I)
 TYPECHECK_RE = re.compile(r"\b(tsc|typecheck|tsgo)\b")
 LINT_RE = re.compile(r"\b(eslint|oxlint|npm run lint|pnpm (run )?lint)\b")
+ARCH_FAIL_RE = re.compile(r"Architecture rule failed|File dependency violation|Circular dependency detected|File pattern violation|Custom file (rule )?violation")
 READ_CMD_RE = re.compile(r"\b(cat|sed -n|head|tail|less|nl|bat|rg|grep|ag)\b")
 
 
@@ -81,6 +82,38 @@ def actions_codex(events):
         elif it.get("type") in ("mcp_tool_call", "web_search"):
             out.append(("other:" + it["type"], json.dumps(it)[:2000]))
     return out
+
+
+def arch_fail_results_claude(events):
+    """Number of tool results (in order) containing the ArchUnitTS failure banner."""
+    hits = []
+    n = 0
+    for e in events:
+        if e.get("type") != "user":
+            continue
+        for c in (e.get("message") or {}).get("content") or []:
+            if not isinstance(c, dict) or c.get("type") != "tool_result":
+                continue
+            n += 1
+            body = c.get("content")
+            if isinstance(body, list):
+                body = "\n".join(x.get("text", "") for x in body if isinstance(x, dict))
+            if isinstance(body, str) and ARCH_FAIL_RE.search(body):
+                hits.append(n)
+    return hits
+
+
+def arch_fail_results_codex(events):
+    hits, n, seen = [], 0, set()
+    for e in events:
+        it = e.get("item") or {}
+        if e.get("type") != "item.completed" or it.get("type") != "command_execution" or it.get("id") in seen:
+            continue
+        seen.add(it.get("id"))
+        n += 1
+        if ARCH_FAIL_RE.search(it.get("aggregated_output") or ""):
+            hits.append(n)
+    return hits
 
 
 def load_events(p: Path):
@@ -150,6 +183,7 @@ def main():
                 "n_test_runs": 0, "ran_tests": 0, "ran_tests_before_first_edit": 0, "n_arch_test_runs": 0,
                 "ran_typecheck": 0, "ran_lint": 0, "ran_tests_after_last_edit": 0,
                 "first_edit_seq": None, "leak_flags": 0,
+                "arch_fail_seen_agent0": 0, "arch_fail_results_agent0": 0, "arch_fail_results_ci_rounds": 0,
             }
             seq = 0
             last_edit_seq, last_test_seq = -1, -1
@@ -158,6 +192,12 @@ def main():
                 h = harness_of(events)
                 feats["harness"] = h
                 acts = actions_codex(events) if h == "codex" else actions_claude(events)
+                fails = arch_fail_results_codex(events) if h == "codex" else arch_fail_results_claude(events)
+                if sess == "0":
+                    feats["arch_fail_results_agent0"] += len(fails)
+                    feats["arch_fail_seen_agent0"] = int(len(fails) > 0)
+                else:
+                    feats["arch_fail_results_ci_rounds"] += len(fails)
                 for kind, target in acts:
                     seq += 1
                     r = rel(target, ws)
