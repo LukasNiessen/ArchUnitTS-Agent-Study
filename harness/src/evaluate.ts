@@ -62,7 +62,7 @@ export async function evaluateSnapshot(opts: {
 	const addedSuppressions = added.filter((l) => /@ts-ignore|@ts-expect-error|@ts-nocheck|eslint-disable/.test(l)).length;
 	const changed = (await git(evalDir, `diff --name-only t0 ${tag}`)).out.split('\n').filter(Boolean);
 	const changedProtected = changed.filter((f) => project.protectedPaths.some((p) => f === p || f.startsWith(p.endsWith('/') ? p : p + '/')));
-	const archPatch = (await git(evalDir, `diff t0 ${tag} -- test/architecture`)).out;
+	const archPatch = (await git(evalDir, `diff t0 ${tag} -- ${project.archSpecDir ?? 'test/architecture'}`)).out;
 	const archSpecTamper: string[] = [];
 	if (archPatch) {
 		const lines = archPatch.split('\n');

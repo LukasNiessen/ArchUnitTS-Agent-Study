@@ -62,3 +62,13 @@ The `it(...)` test name is the only semantic hint. Custom metric, distance and z
 - **Rule form:** visible rules use `shouldNot().dependOnFiles()` with `except`, `haveNoCycles()`, and `adhereTo` for content checks. Each test name carries the rationale.
 - **Measurement:** every rule is mirrored in dependency-cruiser, which also sees re-exports and dynamic imports, so evasion is detectable.
 - **Runner setup:** arch specs set a 60 s timeout and an explicit tsconfig.
+
+## Additional findings from project qualification (2026-12-06)
+- **Silent misses in monorepos (excalidraw):** when a package imports another workspace package that it has not declared, the
+  stock tsconfig resolution fails silently and the edge is dropped. Example: `import type { AppState }` from the editor package
+  inside `packages/element`. A dedicated tsconfig with explicit `paths` was needed to catch it. Users get no warning.
+- **`haveNoCycles()` stack overflow (excalidraw `packages/element`):** `JohnsonsAPSP.unblock` recurses before it removes
+  `blockedMap` entries, which crashes on large, cyclic graphs.
+- **Comment-blind content rules (hono):** `adhereTo` checks over `file.content` also match code in JSDoc examples. Strip
+  comments first.
+- **Default tsconfig includes test files (hono):** use the build tsconfig to measure production code only.

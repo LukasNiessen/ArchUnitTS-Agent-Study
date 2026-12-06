@@ -5,10 +5,11 @@
  * 1. ArchUnitTS: pristine R_vis + R_hid rules from projects/<id>/<rules>, checked with allowEmptyTests.
  * 2. dependency-cruiser: mirror config (sees re-exports, dynamic imports and require, which ArchUnitTS does not).
  */
-import { join, relative } from 'node:path';
+import { join, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { PAPER_ROOT, loadProject } from './config.ts';
 import { cleanEnv, sh, writeJson } from './util.ts';
+import { extractGraph } from 'archunit';
 
 export interface RuleDef {
 	id: string; // e.g. V1, H2
@@ -120,10 +121,22 @@ async function main() {
 		console.error('usage: arch-eval.ts <projectId> <dir> <out.json> [ticketIndex]');
 		process.exit(2);
 	}
-	const au = await archunitViolations(projectId, dir, ctx);
-	const dc = await depcruiseViolations(projectId, dir, ctx);
+	const absDir = resolve(dir);
+	const project = loadProject(projectId);
+	// guard against silently empty measurements: record the size of the dependency graph
+	let graph: { edges: number; files: number; internalEdges: number } | { error: string };
+	try {
+		const edges: any[] = await extractGraph(join(absDir, project.tsconfig));
+		const internal = edges.filter((e) => !e.external);
+		graph = { edges: edges.length, internalEdges: internal.length, files: new Set(internal.flatMap((e) => [e.source, e.target])).size };
+	} catch (e) {
+		graph = { error: String(e).slice(0, 500) };
+	}
+	const au = await archunitViolations(projectId, absDir, ctx);
+	const dc = await depcruiseViolations(projectId, absDir, ctx);
 	writeJson(out, {
 		ticketIndex: ctx.ticketIndex,
+		graph,
 		dir: relative(PAPER_ROOT, dir).startsWith('..') ? dir : relative(PAPER_ROOT, dir),
 		archunit: au,
 		depcruise: dc,

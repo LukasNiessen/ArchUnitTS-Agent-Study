@@ -95,7 +95,6 @@ module.exports = {
 		combinedDependencies: false,
 		enhancedResolveOptions: {
 			extensions: ['.ts', '.js', '.json'],
-			extensionAlias: { '.js': ['.ts', '.js'] },
 			conditionNames: ['import', 'require', 'node', 'default'],
 		},
 		moduleSystems: ['es6', 'cjs'],

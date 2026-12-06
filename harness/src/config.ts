@@ -97,6 +97,8 @@ export interface ProjectConfig {
 	depcruise: string; // dependency-cruiser config mirroring the rules, relative to project folder
 	srcRoots: string[];
 	protectedPaths: string[];
+	/** Where the visible architecture specs live in T/PT workspaces (default test/architecture). */
+	archSpecDir?: string;
 }
 
 export function loadProject(id: string): ProjectConfig {
