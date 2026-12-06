@@ -18,8 +18,9 @@ export default defineConfig({
     include: ['test/acceptance/**/*.spec.ts'],
     globalSetup: [resolve(here, 'support/global-setup.ts')],
     maxWorkers: 2,
-    testTimeout: 60_000,
-    hookTimeout: 180_000,
+    // generous: the host may run several of these runs next to other heavy jobs
+    testTimeout: 120_000,
+    hookTimeout: 300_000,
     env: {
       TZ: 'UTC',
       IMMICH_LOG_LEVEL: 'fatal',

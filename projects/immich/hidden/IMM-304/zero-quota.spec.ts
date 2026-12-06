@@ -3,11 +3,7 @@ import { AcceptanceApp, TestUser, bearer, startApp } from '../t1/support/app.js'
 describe('IMM-304 storage overview for 0-byte quotas and usage above the quota', () => {
   let app: AcceptanceApp;
 
-  const userWith = async (quotaSizeInBytes: number | null, usage: number) => {
-    const user = await app.createUser({ quotaSizeInBytes });
-    await app.setStoredUsage(user.id, usage);
-    return user;
-  };
+  const userWith = (quotaSizeInBytes: number | null, usage: number) => app.createUserWithUsage(quotaSizeInBytes, usage);
 
   const storageOf = async (user: TestUser) => {
     const { status, body } = await app.api.get('/api/users/me/storage').set(bearer(user.token));
@@ -53,7 +49,8 @@ describe('IMM-304 storage overview for 0-byte quotas and usage above the quota',
   });
 
   it('reports a 0-byte quota as 100 % and exceeded after a recalculation', async () => {
-    const user = await userWith(0, 300);
+    const user = await app.createUser({ quotaSizeInBytes: 0 });
+    await app.setStoredUsage(user, 300);
     const { status, body } = await app.api
       .post(`/api/admin/users/${user.id}/storage/recalculate`)
       .set(bearer(app.admin.token));

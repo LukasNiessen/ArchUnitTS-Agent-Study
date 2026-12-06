@@ -18,6 +18,10 @@ describe('IMM-302 storage recalculation and storage status for administrators', 
     app = await startApp();
   });
 
+  afterEach(async () => {
+    await app?.restoreFreshConfig();
+  });
+
   afterAll(async () => {
     await app?.close();
   });
@@ -26,7 +30,7 @@ describe('IMM-302 storage recalculation and storage status for administrators', 
     it('replaces a stored figure that is too high with the size of the uploaded files', async () => {
       const user = await app.createUser({ quotaSizeInBytes: 10_000 });
       await uploadAll(user, [1500, 2500]);
-      await app.setStoredUsage(user.id, 9999);
+      await app.setStoredUsage(user, 9999);
 
       const { status, body } = await recalculate(user.id);
       expect(status).toBe(200);
@@ -39,9 +43,10 @@ describe('IMM-302 storage recalculation and storage status for administrators', 
     });
 
     it('replaces a stored figure that is too low', async () => {
+      await app.setWarningThreshold(90);
       const user = await app.createUser({ quotaSizeInBytes: 10_000 });
       await uploadAll(user, [5000, 4500]);
-      await app.setStoredUsage(user.id, 0);
+      await app.setStoredUsage(user, 0);
 
       const { status, body } = await recalculate(user.id);
       expect(status).toBe(200);
@@ -50,7 +55,7 @@ describe('IMM-302 storage recalculation and storage status for administrators', 
 
     it('reports zero usage for a user without assets, and null quota fields for a user without a quota', async () => {
       const user = await app.createUser({ quotaSizeInBytes: null });
-      await app.setStoredUsage(user.id, 5000);
+      await app.setStoredUsage(user, 5000);
 
       const { status, body } = await recalculate(user.id);
       expect(status).toBe(200);
@@ -60,21 +65,21 @@ describe('IMM-302 storage recalculation and storage status for administrators', 
     it('only changes the figure of the requested user', async () => {
       const target = await app.createUser({ quotaSizeInBytes: 10_000 });
       const other = await app.createUser({ quotaSizeInBytes: 10_000 });
-      await app.setStoredUsage(target.id, 777);
-      await app.setStoredUsage(other.id, 888);
+      await app.setStoredUsage(target, 777);
+      await app.setStoredUsage(other, 888);
 
       expect((await recalculate(target.id)).status).toBe(200);
-      expect(await app.getStoredUsage(target.id)).toBe(0);
-      expect(await app.getStoredUsage(other.id)).toBe(888);
+      expect(await app.storedUsage(target)).toBe(0);
+      expect(await app.storedUsage(other)).toBe(888);
     });
 
     it('is only available to administrators and leaves the figure unchanged otherwise', async () => {
       const user = await app.createUser({ quotaSizeInBytes: 10_000 });
-      await app.setStoredUsage(user.id, 1234);
+      await app.setStoredUsage(user, 1234);
 
       expect((await recalculate(user.id, user.token)).status).toBe(403);
       expect((await app.api.post(`/api/admin/users/${user.id}/storage/recalculate`)).status).toBe(401);
-      expect(await app.getStoredUsage(user.id)).toBe(1234);
+      expect(await app.storedUsage(user)).toBe(1234);
     });
 
     it('answers 400 "User not found" for an unknown user and 400 for an invalid id', async () => {
@@ -99,17 +104,14 @@ describe('IMM-302 storage recalculation and storage status for administrators', 
     };
 
     beforeAll(async () => {
-      ok = await app.createUser({ quotaSizeInBytes: 10_000 });
-      warning = await app.createUser({ quotaSizeInBytes: 10_000 });
-      exceeded = await app.createUser({ quotaSizeInBytes: 10_000 });
-      unlimited = await app.createUser({ quotaSizeInBytes: null });
-      await app.setStoredUsage(ok.id, 8000);
-      await app.setStoredUsage(warning.id, 9100);
-      await app.setStoredUsage(exceeded.id, 10_000);
-      await app.setStoredUsage(unlimited.id, 50_000_000);
+      ok = await app.createUserWithUsage(10_000, 8000);
+      warning = await app.createUserWithUsage(10_000, 9100);
+      exceeded = await app.createUserWithUsage(10_000, 10_000);
+      unlimited = await app.createUserWithUsage(null, 50_000);
     });
 
     it('includes storageStatus for every user in GET /api/admin/users', async () => {
+      await app.setWarningThreshold(90);
       const users = await list();
       const byId = new Map(users.map((user) => [user.id, user.storageStatus]));
       expect(byId.get(ok.id)).toBe('ok');
@@ -123,6 +125,7 @@ describe('IMM-302 storage recalculation and storage status for administrators', 
     });
 
     it('includes storageStatus in GET /api/admin/users/:id', async () => {
+      await app.setWarningThreshold(90);
       for (const [user, expected] of [
         [ok, 'ok'],
         [warning, 'warning'],
@@ -137,6 +140,7 @@ describe('IMM-302 storage recalculation and storage status for administrators', 
     });
 
     it('filters the list with ?storageStatus=', async () => {
+      await app.setWarningThreshold(90);
       const warnings = await list('?storageStatus=warning');
       expect(warnings.map((user) => user.id)).toContain(warning.id);
       expect(warnings.every((user) => user.storageStatus === 'warning')).toBe(true);
@@ -157,6 +161,9 @@ describe('IMM-302 storage recalculation and storage status for administrators', 
     });
 
     it('uses the configured warning threshold', async () => {
+      await app.setWarningThreshold(90);
+      expect((await list()).find((user) => user.id === ok.id)?.storageStatus).toBe('ok');
+
       const { status } = await app.updateConfig((config) => {
         config.user.quotaWarningThreshold = 75;
       });

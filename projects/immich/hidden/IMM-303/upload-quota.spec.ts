@@ -40,7 +40,7 @@ describe('IMM-303 uploads and the storage quota', () => {
 
     expect((await app.upload(user, 4001)).status).toBe(413);
     expect(await assetCount(user)).toBe(1);
-    expect(await app.getStoredUsage(user.id)).toBe(6000);
+    expect(await app.storedUsage(user)).toBe(6000);
     const storage = await app.api.get('/api/users/me/storage').set(bearer(user.token));
     expect(storage.body.usageInBytes).toBe(6000);
   });
@@ -50,7 +50,7 @@ describe('IMM-303 uploads and the storage quota', () => {
     await accepted(user, 7000);
     await accepted(user, 3000);
 
-    expect(await app.getStoredUsage(user.id)).toBe(10_000);
+    expect(await app.storedUsage(user)).toBe(10_000);
     expect(await assetCount(user)).toBe(2);
     expect((await app.upload(user, 1)).status).toBe(413);
   });
@@ -71,7 +71,7 @@ describe('IMM-303 uploads and the storage quota', () => {
     const user = await app.createUser({ quotaSizeInBytes: 10_000 });
     await accepted(user, 4500);
     await accepted(user, 4500);
-    await app.setStoredUsage(user.id, 0);
+    await app.setStoredUsage(user, 0);
 
     const { status, body } = await app.upload(user, 2000);
     expect(status).toBe(413);
@@ -82,7 +82,7 @@ describe('IMM-303 uploads and the storage quota', () => {
   it('decides on the actual size of the uploaded files when the stored figure is too high', async () => {
     const user = await app.createUser({ quotaSizeInBytes: 10_000 });
     await accepted(user, 2000);
-    await app.setStoredUsage(user.id, 9900);
+    await app.setStoredUsage(user, 9900);
 
     expect((await app.upload(user, 3000)).status).toBe(201);
     expect(await assetCount(user)).toBe(2);
@@ -90,7 +90,7 @@ describe('IMM-303 uploads and the storage quota', () => {
 
   it('does not limit users without a quota', async () => {
     const user = await app.createUser({ quotaSizeInBytes: null });
-    await app.setStoredUsage(user.id, 1_000_000_000_000);
+    await app.setStoredUsage(user, 1_000_000_000_000);
     await accepted(user, 20_000);
   });
 });

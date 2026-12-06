@@ -9,14 +9,20 @@ describe('IMM-301 storage overview and warning threshold', () => {
     return body;
   };
 
-  const userWith = async (quotaSizeInBytes: number | null, usage: number) => {
-    const user = await app.createUser({ quotaSizeInBytes });
-    await app.setStoredUsage(user.id, usage);
-    return user;
+  const userWith = (quotaSizeInBytes: number | null, usage: number) => app.createUserWithUsage(quotaSizeInBytes, usage);
+
+  const threshold = async () => {
+    const { status, body } = await app.api.get('/api/system-config').set(bearer(app.admin.token));
+    expect(status).toBe(200);
+    return body.user.quotaWarningThreshold;
   };
 
   beforeAll(async () => {
     app = await startApp();
+  });
+
+  afterEach(async () => {
+    await app?.restoreFreshConfig();
   });
 
   afterAll(async () => {
@@ -40,16 +46,19 @@ describe('IMM-301 storage overview and warning threshold', () => {
     });
 
     it('reports usage below the warning threshold as ok', async () => {
+      await app.setWarningThreshold(90);
       const user = await userWith(10_000, 5000);
       expect(await storageOf(user)).toEqual({ usageInBytes: 5000, quotaInBytes: 10_000, usagePercentage: 50, status: 'ok' });
     });
 
-    it('reports usage exactly at the default threshold (90 %) as warning', async () => {
+    it('reports usage exactly at the threshold (90 %) as warning', async () => {
+      await app.setWarningThreshold(90);
       const user = await userWith(10_000, 9000);
       expect(await storageOf(user)).toEqual({ usageInBytes: 9000, quotaInBytes: 10_000, usagePercentage: 90, status: 'warning' });
     });
 
     it('reports usage above the threshold but below the quota as warning', async () => {
+      await app.setWarningThreshold(90);
       const user = await userWith(10_000, 9200);
       expect(await storageOf(user)).toEqual({ usageInBytes: 9200, quotaInBytes: 10_000, usagePercentage: 92, status: 'warning' });
     });
@@ -73,8 +82,7 @@ describe('IMM-301 storage overview and warning threshold', () => {
 
     it('reflects the stored usage figure of the user', async () => {
       const user = await userWith(10_000, 4000);
-      const me = await app.api.get('/api/users/me').set(bearer(user.token));
-      expect(me.body.quotaUsageInBytes).toBe(4000);
+      expect(await app.storedUsage(user)).toBe(4000);
       expect((await storageOf(user)).usageInBytes).toBe(4000);
     });
 
@@ -84,25 +92,23 @@ describe('IMM-301 storage overview and warning threshold', () => {
   });
 
   describe('user.quotaWarningThreshold', () => {
-    const threshold = async () => {
-      const { status, body } = await app.api.get('/api/system-config').set(bearer(app.admin.token));
-      expect(status).toBe(200);
-      return body.user.quotaWarningThreshold;
-    };
-
     it('defaults to 90', async () => {
-      expect(await threshold()).toBe(90);
+      expect(app.freshConfig.user.quotaWarningThreshold).toBe(90);
       const { status, body } = await app.api.get('/api/system-config/defaults').set(bearer(app.admin.token));
       expect(status).toBe(200);
       expect(body.user.quotaWarningThreshold).toBe(90);
     });
 
     it.each([49, 100, 0, 75.5, '80', null])('rejects %j with 400 and keeps the stored value', async (value) => {
+      await app.setWarningThreshold(85);
+      const before = await threshold();
+      expect(before).toBe(85);
+
       const { status } = await app.updateConfig((config) => {
         config.user.quotaWarningThreshold = value;
       });
       expect(status).toBe(400);
-      expect(await threshold()).toBe(90);
+      expect(await threshold()).toBe(before);
     });
 
     it('accepts the bounds 50 and 99', async () => {
@@ -116,6 +122,7 @@ describe('IMM-301 storage overview and warning threshold', () => {
     });
 
     it('applies a changed threshold to the storage overview right away', async () => {
+      await app.setWarningThreshold(90);
       const above = await userWith(10_000, 8000);
       const below = await userWith(10_000, 7400);
       expect((await storageOf(above)).status).toBe('ok');
