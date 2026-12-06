@@ -302,3 +302,8 @@ Times are UTC.
     That is the harness's own mechanism. `transcripts.py` now allow-lists the run's own session directory (11 flags remain, all environment probing).
   - Decision: environment probing is reported, not excluded. Exclusion is reserved for access to study material (paper repo, hidden tests,
     other workspaces, evaluation directories, other sessions' transcripts).
+
+## 2026-12-06 14:45: pre-registration frozen
+- Tag `prereg-v1` → commit 9956e5d.
+- SHA-256 of `01-preregistration/PREREGISTRATION.md`: `9d6a81b8c4c32a91f9dd8c9a96197ed99c4d49b14c33756b388da03d8c256817`.
+- No main-run data exist at this point (only `pilot` stage and the aborted pilot under `data/aborted/`).
