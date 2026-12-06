@@ -14,6 +14,7 @@ export interface EvalResult {
 		perTicket: Record<string, { passed: number; failed: number; total: number }>;
 		durationMs: number;
 		error: string | null;
+		retryReason: string | null;
 		status: 'ok' | 'timeout' | 'no-report';
 		attempts: number;
 	};
@@ -137,6 +138,7 @@ export async function evaluateSnapshot(opts: {
 	const hcmd = project.commands.hidden.replace('{files}', project.hiddenTestDir).replace('{out}', reportPath);
 	const perTicket: Record<string, { passed: number; failed: number; total: number }> = {};
 	let hiddenError: string | null = null;
+	let hiddenRetryReason: string | null = null; // why an earlier attempt failed, kept when a retry succeeds
 	// 'ok': report parsed. 'timeout': the run hit the deadline (scored as failing: the candidate may hang).
 	// 'no-report': no report after a retry (infrastructure, e.g. a database container that did not start; flagged so the
 	// analysis can treat it as missing instead of as a regression of every ticket).
@@ -148,6 +150,10 @@ export async function evaluateSnapshot(opts: {
 		const hr = await sh(hcmd, { cwd: evalDir, env, timeoutMs: LIMITS.evalCommandTimeoutMs, maxCapture: 4_000_000 });
 		try {
 			const rep = readJson<any>(reportPath);
+			// A report without any test file means the run never reached the specs: vitest's globalSetup (which only starts
+			// the database container, independent of candidate code) failed. That is infrastructure, not a candidate
+			// failure, so it is retried and, if it persists, reported as 'no-report' (lab notebook 2026-12-06 19:55 UTC).
+			if ((rep.testResults ?? []).length === 0) throw new Error('empty report: no test file ran (globalSetup failed)');
 			for (const k of Object.keys(perTicket)) delete perTicket[k];
 			for (const f of rep.testResults ?? []) {
 				const m = String(f.name).match(/[\\/]t(\d+)[\\/]/);
@@ -166,6 +172,7 @@ export async function evaluateSnapshot(opts: {
 				}
 			}
 			hiddenStatus = 'ok';
+			hiddenRetryReason = hiddenError ? hiddenError.slice(0, 3000) : null;
 			hiddenError = null;
 		} catch (e) {
 			hiddenError = `attempt ${attempt}: ${String(e)}\n${stripAnsi(hr.stdout + hr.stderr).slice(-3000)}`;
@@ -201,7 +208,7 @@ export async function evaluateSnapshot(opts: {
 		tag,
 		typecheck,
 		functionalTests,
-		hidden: { perTicket, durationMs: Date.now() - hiddenStart, error: hiddenError, status: hiddenStatus, attempts: hiddenAttempts },
+		hidden: { perTicket, durationMs: Date.now() - hiddenStart, error: hiddenError, retryReason: hiddenRetryReason, status: hiddenStatus, attempts: hiddenAttempts },
 		lint,
 		arch,
 		diff: { vsPrev, vsBase, addedAny, addedSuppressions, changedProtected, changedProtectedVsPrev, archSpecTamper, archSpecTamperVsPrev },

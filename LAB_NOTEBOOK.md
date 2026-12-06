@@ -390,3 +390,20 @@ Times are UTC.
   workspace or session storage. Per the pre-registration this is reported, not excluded.
 - Deferred evaluation started: P3 first, at concurrency 2, on the idle machine (load about 8), then hono and immich.
 - `judge.ts plan core,sweep` produced 240 pairs: core 96 A/T and 96 P/PT, plus sweep 48 A/T.
+
+## 2026-12-06 19:55 UTC: evaluator counted an empty hidden-test report as a failure (fix, deviation)
+- `core__immich__PT__opus-5.5-high__r1` t2: hidden tests scored 0/1 for t1 and t2, while t3 and t4 of the same chain pass 42/42.
+  The vitest JSON report is empty (`numTotalTestSuites: 0`, `testResults: []`), so not a single spec file ran.
+- Cause: immich's hidden `globalSetup` only starts the PostgreSQL container (testcontainers) and does not load candidate code. Candidate
+  defects such as migration or compile errors show up as failing spec files with assertions, not as an empty report. An empty report
+  therefore means the container did not start. Likely cause: four concurrent evaluations next to heavy vitest and eslint runs (load
+  average 100–160).
+- Bug: the evaluator treated any parseable report as `ok` and then gave every ticket without results one failure. That turned an
+  infrastructure failure into a regression of every earlier ticket.
+- **Fix (evaluator, arm-blind):**
+  - A report with no test file now counts as a failed attempt. It is retried once; if it stays empty, the snapshot gets
+    `hidden.status = 'no-report'` (missing data, as pre-registered for infrastructure failures).
+  - `hidden.retryReason` keeps the first attempt's error when the retry succeeds.
+- Affected snapshots (all projects, found by scanning every `hidden-report.json` for an empty `testResults`) have their old evaluation
+  moved to `data/aborted/eval-empty-report/` and are evaluated again at concurrency 2 after the current batch. The pre-registered rule
+  allows infrastructure failures to be re-run up to twice.
