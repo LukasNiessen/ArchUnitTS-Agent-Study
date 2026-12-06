@@ -345,3 +345,10 @@ Times are UTC.
   - In the pilots, agents recognised the `EPERM` failures as environmental.
   - Reported as a limitation: inside agent sessions on immich, the controller specs cannot run.
 - The main run restarts with a fresh 6 h soft deadline.
+
+## 2026-12-06 18:40: judge pairs fixed by finished tickets
+- `judge.ts plan` now forms pairs from tickets that are done in both chains, instead of from tickets whose evaluation diff already exists.
+  `run` skips pairs whose diffs are not there yet.
+- Reason: the balanced, seeded order assignment (which change each judge sees first) is computed over the full pair list. Planning once,
+  before evaluation finishes, keeps that assignment fixed, and P3 pairs can be judged while hono and immich are still being evaluated.
+- No change to the prompt, the blinding or the analysis.

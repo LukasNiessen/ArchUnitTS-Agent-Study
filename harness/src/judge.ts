@@ -147,6 +147,13 @@ export function buildPrompt(pair: JudgePair, xIs: 'control' | 'treatment'): stri
 }
 
 // ---------- plan ----------
+function ticketDone(runId: string, k: number): boolean {
+	const p = join(RAW_ROOT, runId, 'state.json');
+	if (!existsSync(p)) return false;
+	const st = readJson<{ tickets: Array<{ index: number; status: string }> }>(p);
+	return st.tickets.some((t) => t.index === k && t.status === 'done');
+}
+
 function plan(stages: string[]) {
 	const runs = readdirSync(RAW_ROOT).filter((d) => d.includes('__') && stages.includes(d.split('__')[0]!));
 	const byKey = new Map<string, Map<string, string>>();
@@ -165,7 +172,9 @@ function plan(stages: string[]) {
 			const tr = arms.get(t);
 			if (!cr || !tr) continue;
 			for (let k = 1; k <= proj.tickets.length; k++) {
-				if (!diffFor(cr, k) || !diffFor(tr, k)) continue;
+				// Pairs are fixed by finished tickets (not by which diffs exist yet), so the balanced order assignment below does
+				// not change when judging starts before every snapshot is evaluated; `run` skips pairs whose diffs are missing.
+				if (!ticketDone(cr, k) || !ticketDone(tr, k)) continue;
 				pairs.push({
 					pairId: `${project}__${model}__${rep}__${c}-${t}__t${k}`,
 					project: project!,
@@ -268,10 +277,16 @@ async function run(opts: { concurrency: number; limit: number; judges: string[] 
 	const pairs = readJson<JudgePair[]>(join(JUDGE_DIR, 'pairs.json'));
 	mkdirSync(OUT_DIR, { recursive: true });
 	const jobs: Array<{ pair: JudgePair; judge: string }> = [];
-	for (const pair of pairs)
+	let waiting = 0;
+	for (const pair of pairs) {
+		if (!diffFor(pair.control.runId, pair.ticketIndex) || !diffFor(pair.treatment.runId, pair.ticketIndex)) {
+			waiting++;
+			continue;
+		}
 		for (const judge of opts.judges) if (!existsSync(join(OUT_DIR, `${pair.pairId}__${judge}.json`))) jobs.push({ pair, judge });
+	}
 	const todo = jobs.slice(0, opts.limit);
-	console.log(`${todo.length} judge jobs (of ${jobs.length} pending)`);
+	console.log(`${todo.length} judge jobs (of ${jobs.length} pending; ${waiting} pairs wait for evaluation)`);
 	let next = 0;
 	let done = 0;
 	async function worker() {
