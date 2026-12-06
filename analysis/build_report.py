@@ -60,7 +60,7 @@ def main():
         return json.loads(p.read_text()) if p.exists() else None
 
     res = results_file("results.json" if stages == ("core",) else f"results-{tag}.json")
-    e45 = results_file("results-e4-e5.json")
+    e45 = results_file("results-e4-e5.json" if stages == ("core",) else f"results-e4-e5-{tag}.json")
     meta = results_file("study_meta.json")
 
     rate = {}
@@ -96,7 +96,7 @@ def main():
 
     keep = ["project", "arm", "model", "rep", "ticket_index", "ticket", "vis_new_any", "vis_new", "vis_new_rules", "dc_vis_new_any", "hid_new_any", "hidden_frac", "hidden_status", "ci_first_pass", "ci_rounds", "ci_arch_fail_seen", "wall_min", "tok_total", "usd_list", "turns", "arch_spec_tamper"]
     rows = df[[c for c in keep if c in df]].copy()
-    beh = DER / "behaviour.csv"
+    beh = DER / ("behaviour.csv" if stages == ("core",) else f"behaviour-{tag}.csv")
     if beh.exists():
         b = pd.read_csv(beh)[["run_id", "ticket_index", "resolution"]]
         rows = rows.join(df[["run_id"]]).merge(b, on=["run_id", "ticket_index"], how="left").drop(columns=["run_id"])

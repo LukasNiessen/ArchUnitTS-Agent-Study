@@ -47,7 +47,7 @@ def classify(r) -> str | None:
     return "ignore"
 
 
-def behaviour(df: pd.DataFrame, tf: pd.DataFrame):
+def behaviour(df: pd.DataFrame, tf: pd.DataFrame, tag: str = "core"):
     m = df.merge(tf[[c for c in tf.columns if c not in ("stage", "project", "arm", "model", "rep")]], on=["run_id", "ticket_index"], how="left")
     m["resolution"] = m.apply(classify, axis=1)
     out = {}
@@ -60,7 +60,7 @@ def behaviour(df: pd.DataFrame, tf: pd.DataFrame):
     cols = [c for c in ["read_agents_md", "read_arch_spec", "ran_tests", "ran_tests_after_last_edit", "n_test_runs", "n_arch_test_runs", "edited_arch_spec", "edited_agents_md", "n_subagent", "leak_flags"] if c in m]
     out["process_by_arm"] = m.groupby("arm")[cols].mean().to_dict(orient="index")
     out["process_by_model_arm"] = m.groupby(["model", "arm"])[cols].mean().reset_index().to_dict(orient="records")
-    m.to_csv(DER / "behaviour.csv", index=False)
+    m.to_csv(DER / ("behaviour.csv" if tag == "core" else f"behaviour-{tag}.csv"), index=False)
     return out
 
 
@@ -97,10 +97,12 @@ def boot(d, n=5000):
     return (float(np.quantile(mm, 0.025)), float(np.quantile(mm, 0.975)))
 
 
-def quality():
+def quality(stages=("core",)):
     rows = []
     for f in sorted(JUDGE.glob("*__claude.json")) + sorted(JUDGE.glob("*__codex.json")):
         j = json.loads(f.read_text())
+        if j["control"]["runId"].split("__")[0] not in stages:
+            continue
         pref = {"treatment": 1.0, "control": 0.0, "tie": 0.5}[j["preferredArmRole"]]
         row = {k: j[k] for k in ["pairId", "project", "model", "rep", "ticketIndex", "contrast", "judge", "xIs"]}
         row["pref_treatment"] = pref
@@ -113,11 +115,13 @@ def quality():
     if not rows:
         return {"n": 0}
     q = pd.DataFrame(rows)
-    q.to_csv(DER / "judgements.csv", index=False)
+    q.to_csv(DER / f"judgements-{'-'.join(stages)}.csv", index=False)
     out = {"n_judgements": int(len(q)), "n_pairs": int(q.pairId.nunique())}
     # per chain pair (project, model, rep, contrast): mean preference over tickets and judges
     q["chain_pair"] = q["project"] + "|" + q["model"] + "|" + q["rep"].astype(str) + "|" + q["contrast"]
-    for scope, sub in [("pooled", q)] + [(c, q[q.contrast == c]) for c in sorted(q.contrast.unique())] + [(f"judge={j}", q[q.judge == j]) for j in sorted(q.judge.unique())]:
+    scopes = [("pooled", q)] + [(c, q[q.contrast == c]) for c in sorted(q.contrast.unique())] + [(f"judge={j}", q[q.judge == j]) for j in sorted(q.judge.unique())]
+    scopes += [(f"project={p}", q[q.project == p]) for p in sorted(q.project.unique())] + [(f"model={m}", q[q.model == m]) for m in sorted(q.model.unique())]
+    for scope, sub in scopes:
         cp = sub.groupby("chain_pair")["pref_treatment"].mean() - 0.5
         res = {"n_chain_pairs": int(len(cp)), "pref_treatment": float(sub["pref_treatment"].mean()), "ci95_minus_0.5": boot(cp.to_numpy()), "p_two_sided": signflip(cp.to_numpy())}
         for dim in ["correctness", "design", "code_quality", "tests", "overall"]:
@@ -140,8 +144,9 @@ def main():
     df = pd.read_csv(DER / "tickets.csv")
     df = df[df.stage.isin(stages)]
     tf = pd.read_csv(DER / "transcript_features.csv") if (DER / "transcript_features.csv").exists() else pd.DataFrame(columns=["run_id", "ticket_index"])
-    res = {"E5_behaviour": behaviour(df, tf), "E4_quality": quality()}
-    (DER / "results-e4-e5.json").write_text(json.dumps(res, indent=2, default=lambda o: o.item() if hasattr(o, "item") else str(o)))
+    res = {"E5_behaviour": behaviour(df, tf, "-".join(stages)), "E4_quality": quality(stages)}
+    name = "results-e4-e5.json" if stages == ("core",) else f"results-e4-e5-{'-'.join(stages)}.json"
+    (DER / name).write_text(json.dumps(res, indent=2, default=lambda o: o.item() if hasattr(o, "item") else str(o)))
     print(json.dumps(res, indent=1, default=str)[:4000])
 
 
