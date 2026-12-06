@@ -30,3 +30,33 @@ Times are UTC.
   - Tests take 100–113 s (22 s with `--maxWorkers=10`).
   - It ships its own AGENTS.md, CLAUDE.md and .claude config, which would need normalising across arms.
   - The decision between actual and immich waits for the immich report.
+
+## 2026-12-06: second real project = immich server; E4 judge; transcript scanner
+- **immich qualification:** suitable with caveats (projects/_candidates/immich-qualification.md):
+  - commit a703878, 55k non-comment LOC in server/src
+  - documented layering controllers → services → repositories, with no enforcement
+  - unit suite 2,899 tests in about 23 s; tsc 2.7 s; eslint 21 s
+  - R_vis V1–V10 and R_hid H1–H5 pass at base with 6 documented exclusions
+- **Decision: immich over actual.**
+  - Immich's architecture is documented and is the canonical layered case.
+  - Its suite is 4× faster.
+  - actual's layering is inferred, and its suite takes 100–113 s.
+  - Excalidraw stays the fallback.
+- **Validity decision: immich hidden tests run against a real Postgres** (immich's own `ghcr.io/immich-app/postgres:14-vectorchord0.4.3`
+  image, pulled once, 742 MB), not the automocked-repository unit harness.
+  - Rationale: a conformant solution often adds a repository method. Automocks return undefined, which would systematically
+    penalise conformant solutions.
+  - Hidden tests run only in the evaluator, never in the agent's CI.
+- **ArchUnitTS bug confirmed in a third codebase:** `haveNoCycles()` over a large scope overflows the stack in `JohnsonsAPSP.unblock` (immich, actual, excalidraw).
+- **E4 judge** (harness/src/judge.ts):
+  - **Pairs:** ticket-level A-vs-T and P-vs-PT, from the same model, project, rep and ticket.
+  - **Judges:** Claude Opus 5.5 (high, `--tools ""`, `--json-schema`) and GPT-6.2-Astra (high, read-only sandbox, `--output-schema`).
+  - **Order:** seeded and balanced; the two judges always see opposite orders.
+  - **Blinding:** arch spec dir, AGENTS/CLAUDE.md and lockfiles are dropped, and lines mentioning archunit are redacted.
+  - **Context:** the judges get the prose AGENTS.md (the documented architecture) plus the ticket.
+  - **Scores:** correctness, design, code_quality, tests and overall (1–5), plus a preference.
+  - **Self-test:** both CLIs return schema-valid verdicts (Opus 6.9 s, Astra 10.7 s on a toy pair).
+- **Transcript scanner** (analysis/transcripts.py):
+  - It records agent actions per ticket: AGENTS.md / arch-spec reads, test runs, arch-spec edits, and tests run after the last edit.
+  - It runs a leakage scan over agent-issued actions only. Validated on the recorded mechanics fixtures: all 3 escape probes are flagged
+    (1 outside write and 1 outside read for Claude, 1 outside read for Codex).
