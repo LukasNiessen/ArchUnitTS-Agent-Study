@@ -375,3 +375,18 @@ Times are UTC.
 - Not changed mid-run: core hono runs are complete, the instrument stays identical across all runs, and one sweep chain with the same
   overlay is still pending.
 - To check after evaluation: no `.claude/` path appears in any snapshot diff.
+
+## 2026-12-06 19:22 UTC: main run complete
+- Started 13:59:38 UTC; scheduler finished 19:22:17 UTC (5 h 22 min 39 s), within the 6 h soft deadline. No chain was cut.
+- 120/120 chains (core 96, sweep 24), 480/480 tickets, every ticket on its first attempt. No harness errors, no rate limits, no
+  timeouts.
+- Simulated CI: 463/480 tickets green on the first CI run. 17 tickets needed one feedback round; none needed a second, and all 480 ended
+  green. Only one CI round showed a red architecture test, and it was the `.claude` empty-test artifact (18:33 entry).
+- Load: concurrent immich vitest runs pushed the load average to 275–434 at times. Wall-clock outcomes are measured under that load.
+  Arms within a block ran concurrently, so they shared it.
+- Leakage scan of 480 tickets: 41 flags, all environment probing (Astra on immich looking for a local PostgreSQL or Docker for the
+  medium tests: `/Library/PostgreSQL`, `/Applications/Postgres.app`, `/var/run/docker.sock`, `ls -a` of its own volume root) plus three
+  hallucinated paths that do not exist (two Sonnet 4.6, one Haiku 4.5). None touches the study repository, the hidden tests, another
+  workspace or session storage. Per the pre-registration this is reported, not excluded.
+- Deferred evaluation started: P3 first, at concurrency 2, on the idle machine (load about 8), then hono and immich.
+- `judge.ts plan core,sweep` produced 240 pairs: core 96 A/T and 96 P/PT, plus sweep 48 A/T.
