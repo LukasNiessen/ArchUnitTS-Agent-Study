@@ -2,17 +2,19 @@
  * Harness CLI.
  *   node harness/src/cli.ts plan <name> --stage core --projects a,b --arms A,P,T,PT --models m1,m2 --reps 2 [--seed 42] [--priority 1]
  *   node harness/src/cli.ts run <plan>[,<plan2>] --claude 8 --codex 8 --eval 4 --hours 6
- *   node harness/src/cli.ts eval <runId> <ticketIndex>          (re-evaluate one snapshot)
+ *   node harness/src/cli.ts eval <runId> <ticketIndex>          (re-evaluate one snapshot on a clone)
+ *   node harness/src/cli.ts evalpending <plan>[,<plan2>]        (evaluate all unevaluated snapshots in place; only when nothing runs)
+ *   node harness/src/cli.ts prewarm <plan>[,<plan2>] [--concurrency 3]  (create workspaces ahead of the timed run)
  *   node harness/src/cli.ts status <plan>
  */
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { DATA_ROOT, EVAL_TMP_ROOT, MODELS, loadProject, runIdOf, type Arm, type RunSpec } from './config.ts';
-import { loadState, runDir } from './chain.ts';
+import { evaluateChain, loadState, runDir, saveState } from './chain.ts';
 import { evaluateSnapshot } from './evaluate.ts';
 import { loadPlan, runSchedule } from './scheduler.ts';
 import { log, setLogFile, shuffle, writeJson, readJson } from './util.ts';
-import { cloneForEval } from './workspace.ts';
+import { cloneForEval, createWorkspace } from './workspace.ts';
 
 function flag(args: string[], name: string, def?: string): string {
 	const i = args.indexOf(`--${name}`);
@@ -75,6 +77,41 @@ async function main() {
 		await cloneForEval(ws, evalDir, `t${k}`);
 		const r = await evaluateSnapshot({ project, evalDir, ticketIndex: k, outDir: join(runDir(runId), `t${k}`, 'eval') });
 		console.log(JSON.stringify({ hidden: r.hidden.perTicket, arch: r.arch?.archunit?.violations?.length }, null, 2));
+		return;
+	}
+	if (cmd === 'evalpending') {
+		const runs = name.split(',').flatMap((p) => loadPlan(p));
+		for (const r of runs) {
+			const s = loadState(r);
+			if (!s.workspace || !s.tickets.some((t) => t.status === 'done')) continue;
+			log(`evalpending ${r.runId}`);
+			await evaluateChain(r);
+		}
+		return;
+	}
+	if (cmd === 'prewarm') {
+		const runs = name.split(',').flatMap((p) => loadPlan(p));
+		const todo = runs.filter((r) => {
+			const s = loadState(r);
+			return s.status === 'pending' && (!s.workspace || !existsSync(s.workspace.dir));
+		});
+		const conc = Number(flag(rest, 'concurrency', '3'));
+		let next = 0;
+		let done = 0;
+		const t0 = Date.now();
+		await Promise.all(
+			Array.from({ length: conc }, async () => {
+				while (next < todo.length) {
+					const r = todo[next++]!;
+					const s = loadState(r);
+					s.workspace = await createWorkspace(loadProject(r.project), r.arm);
+					saveState(s);
+					writeJson(join(runDir(r.runId), 'workspace.json'), s.workspace);
+					done++;
+					log(`prewarm ${done}/${todo.length} ${r.runId} (${((Date.now() - t0) / 60000).toFixed(1)} min)`);
+				}
+			}),
+		);
 		return;
 	}
 	if (cmd === 'status') {

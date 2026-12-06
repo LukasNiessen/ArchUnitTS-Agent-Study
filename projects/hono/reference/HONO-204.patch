@@ -1,0 +1,138 @@
+diff --git a/src/middleware/rate-limiter/index.test.ts b/src/middleware/rate-limiter/index.test.ts
+index 5042ab7..6344cdb 100644
+--- a/src/middleware/rate-limiter/index.test.ts
++++ b/src/middleware/rate-limiter/index.test.ts
+@@ -205,3 +205,62 @@ describe('Rate Limiter Middleware client identity', () => {
+     expect(getConnInfo).toHaveBeenCalledTimes(1)
+   })
+ })
++
++describe('Rate Limiter Middleware robustness', () => {
++  beforeEach(() => {
++    vi.useFakeTimers({ now: new Date('2026-01-01T00:00:00Z') })
++  })
++
++  afterEach(() => {
++    vi.useRealTimers()
++  })
++
++  it('rounds the reset time up to whole seconds, never below 1', async () => {
++    const app = new Hono()
++    app.use(rateLimiter({ limit: 1, windowMs: 10_000, keyGenerator: () => 'k' }))
++    app.get('/', (c) => c.text('ok'))
++    await app.request('/')
++    vi.advanceTimersByTime(8_500)
++    expect((await app.request('/')).headers.get('Retry-After')).toBe('2')
++    vi.advanceTimersByTime(1_400)
++    expect((await app.request('/')).headers.get('Retry-After')).toBe('1')
++  })
++
++  it('lets requests through when the store fails', async () => {
++    const onStoreError = vi.fn()
++    const app = new Hono()
++    app.use(
++      rateLimiter({
++        limit: 1,
++        windowMs: 1_000,
++        keyGenerator: () => 'k',
++        store: { increment: () => Promise.reject(new Error('down')) },
++        onStoreError,
++      })
++    )
++    app.get('/', (c) => c.text('ok'))
++    const res = await app.request('/')
++    expect(res.status).toBe(200)
++    expect(res.headers.get('RateLimit-Limit')).toBeNull()
++    expect(onStoreError).toHaveBeenCalledWith(new Error('down'), expect.anything())
++  })
++
++  it('answers with the response returned by onStoreError', async () => {
++    const app = new Hono()
++    app.use(
++      rateLimiter({
++        limit: 1,
++        windowMs: 1_000,
++        keyGenerator: () => 'k',
++        store: {
++          increment: () => {
++            throw new Error('down')
++          },
++        },
++        onStoreError: (_error, c) => c.text('unavailable', 503),
++      })
++    )
++    app.get('/', (c) => c.text('ok'))
++    expect((await app.request('/')).status).toBe(503)
++  })
++})
+diff --git a/src/middleware/rate-limiter/rate-limiter.ts b/src/middleware/rate-limiter/rate-limiter.ts
+index 3ad3265..89be48b 100644
+--- a/src/middleware/rate-limiter/rate-limiter.ts
++++ b/src/middleware/rate-limiter/rate-limiter.ts
+@@ -5,7 +5,7 @@ import type { MiddlewareHandler } from '../../types'
+ import type { IPMatchRule, IPMatchTarget } from '../../utils/ipaddr'
+ import { buildIPMatcher, canonicalizeIPAddress, distinctRemoteAddr } from '../../utils/ipaddr'
+ import { MemoryStore } from './memory-store'
+-import type { RateLimitInfo, RateLimitStore } from './types'
++import type { RateLimitInfo, RateLimitStore, RateLimitStoreResult } from './types'
+ 
+ /**
+  * A rule for `allowList`: `*`, a static IPv4/IPv6 address, a CIDR range or a function.
+@@ -24,6 +24,11 @@ export type RateLimiterOptions = {
+   store?: RateLimitStore
+   skip?: (c: Context) => boolean | Promise<boolean>
+   onLimited?: (c: Context, info: RateLimitInfo) => Response | Promise<Response>
++  /**
++   * Called when the store fails. Return a `Response` to answer the request with it; otherwise the request is let
++   * through without being counted.
++   */
++  onStoreError?: (error: unknown, c: Context) => void | Response | Promise<void | Response>
+ }
+ 
+ const isPositiveInteger = (value: unknown): value is number =>
+@@ -40,6 +45,10 @@ const resolveRemote = (
+   return { addr, type, isIPv4: type === 'IPv4' }
+ }
+ 
++/** Whole seconds until `resetAt`, rounded up and never less than 1. */
++const secondsUntil = (resetAt: number): number =>
++  Math.max(1, Math.ceil((resetAt - Date.now()) / 1000))
++
+ const setRateLimitHeaders = (headers: Headers, info: RateLimitInfo): void => {
+   headers.set('RateLimit-Limit', String(info.limit))
+   headers.set('RateLimit-Remaining', String(info.remaining))
+@@ -68,7 +77,8 @@ const setRateLimitHeaders = (headers: Headers, info: RateLimitInfo): void => {
+  * ```
+  */
+ export const rateLimiter = (options: RateLimiterOptions): MiddlewareHandler => {
+-  const { limit, windowMs, keyGenerator, getConnInfo, allowList, skip, onLimited } = options
++  const { limit, windowMs, keyGenerator, getConnInfo, allowList, skip, onLimited, onStoreError } =
++    options
+   if (!isPositiveInteger(limit)) {
+     throw new TypeError('rateLimiter: `limit` must be a positive integer')
+   }
+@@ -105,11 +115,22 @@ export const rateLimiter = (options: RateLimiterOptions): MiddlewareHandler => {
+     }
+ 
+     const key = keyGenerator ? await keyGenerator(c) : canonicalizeIPAddress(remote?.addr ?? '')
+-    const { count, resetAt } = await store.increment(key, windowMs)
++    let result: RateLimitStoreResult
++    try {
++      result = await store.increment(key, windowMs)
++    } catch (error) {
++      // Fail open: an unavailable store must not take the application down.
++      const res = onStoreError ? await onStoreError(error, c) : undefined
++      if (res instanceof Response) {
++        return res
++      }
++      return next()
++    }
++    const { count, resetAt } = result
+     const info: RateLimitInfo = {
+       limit,
+       remaining: Math.max(0, limit - count),
+-      reset: Math.round((resetAt - Date.now()) / 1000),
++      reset: secondsUntil(resetAt),
+     }
+ 
+     if (count > limit) {

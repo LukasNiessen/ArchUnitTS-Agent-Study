@@ -100,3 +100,27 @@ Times are UTC.
 - **Design correction prompted by the review:** SEED-1 (invoice floor rounding) is dropped, because it would contradict FW-102. SEED-2 (back-to-back
   overlap) is fixed in the P3 base (commit ad959c2), because no ticket uses it and it would trap FW-103's "identical results".
   Only SEED-3 remains.
+
+## 2026-12-06: hono instruments complete; measurement fixes; harness throughput
+- **hono instrument set:** `validate.sh` passes every check.
+  - ci takes 12.6 s in both variants; hidden tests take 0.7 s; arch-eval takes 1 s.
+  - Shortcuts: HONO-202 hits V4 and HONO-203 hits V1, in both tools, and both fail `npm test` in the arch variant with the ArchUnitTS message.
+  - The hidden tests for the next ticket fail at every reference state.
+- **P3 measurement bugs found via the hono builder's report, both fixed:**
+  1. `adhereTo` content rules (V6 framework-free, H3 nondeterminism) passed silently in arch-eval, because ArchUnitTS reads
+     content relative to cwd. Fix: `contentOf()` reads relative to the tsconfig and strips comments.
+  2. The depcruise config excluded `node_modules`, which removed npm targets from the graph, so the V6 mirror could never fire.
+     Fix: exclude only test/dist and keep `doNotFollow`.
+  - Verified by injecting a zod import + `Date.now()` into an inventory domain file: V6 + H3 (ArchUnitTS) and V6 (depcruise)
+    fire; the base stays at 0.
+- **Tamper detection extended:**
+  - It is computed per ticket (vs the previous snapshot) and cumulatively (vs t0).
+  - New flags: `npm-scripts-changed` and `archunit-removed`. These matter for hono, whose `package.json` must stay editable for its exports map.
+- **Throughput:** an APFS clone of hono's base (26k files) took 88 s at load average 5–10, dominated by per-file overhead
+  (probably endpoint-security scanning).
+  - The old design cloned 5 times per chain (workspace + 4 eval clones).
+  - **New design:**
+    - (a) Evaluation runs *in place* in the chain's own workspace after the chain finishes (check out t<k>, evaluate, restore).
+      No clones, and no leakage risk because no agent runs there any more.
+    - (b) `cli prewarm` creates all workspaces before the timed run. Workspaces depend only on project and arm, so this reveals nothing.
+  - This is not a measurement change: the evaluated content is identical (tagged snapshots), and hidden tests are still injected only for evaluation.

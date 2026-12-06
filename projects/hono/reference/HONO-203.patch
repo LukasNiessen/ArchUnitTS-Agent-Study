@@ -1,0 +1,230 @@
+diff --git a/src/helper/conninfo/index.test.ts b/src/helper/conninfo/index.test.ts
+new file mode 100644
+index 0000000..e8dc1bd
+--- /dev/null
++++ b/src/helper/conninfo/index.test.ts
+@@ -0,0 +1,18 @@
++import { getConnInfoOnce } from '.'
++import { Context } from '../../context'
++
++describe('getConnInfoOnce', () => {
++  it('calls each function once per request', () => {
++    const c = new Context(new Request('http://localhost/'))
++    const other = new Context(new Request('http://localhost/'))
++    const first = vi.fn(() => ({ remote: { address: '192.0.2.1' } }))
++    const second = vi.fn(() => '192.0.2.2')
++
++    expect(getConnInfoOnce(c, first)).toEqual({ remote: { address: '192.0.2.1' } })
++    expect(getConnInfoOnce(c, first)).toBe(getConnInfoOnce(c, first))
++    expect(getConnInfoOnce(c, second)).toBe('192.0.2.2')
++    expect(getConnInfoOnce(other, first)).toEqual({ remote: { address: '192.0.2.1' } })
++    expect(first).toHaveBeenCalledTimes(2)
++    expect(second).toHaveBeenCalledTimes(1)
++  })
++})
+diff --git a/src/helper/conninfo/index.ts b/src/helper/conninfo/index.ts
+index b3a11c2..0d3e0dc 100644
+--- a/src/helper/conninfo/index.ts
++++ b/src/helper/conninfo/index.ts
+@@ -3,4 +3,37 @@
+  * ConnInfo Helper for Hono.
+  */
+ 
++import type { Context } from '../../context'
++import type { ConnInfo, GetConnInfo } from './types'
++
+ export type { AddressType, NetAddrInfo, ConnInfo, GetConnInfo } from './types'
++
++type ConnInfoLookup = GetConnInfo | ((c: Context) => string)
++
++const lookups = new WeakMap<Context, Map<ConnInfoLookup, ConnInfo | string>>()
++
++/**
++ * Calls `getConnInfo` at most once per request and function, and returns the remembered result on later calls
++ * for the same request.
++ *
++ * @param c - The request's context.
++ * @param getConnInfo - The runtime's `getConnInfo`, or a function returning the client address as a string.
++ * @returns The result of `getConnInfo(c)`.
++ */
++export const getConnInfoOnce = (c: Context, getConnInfo: ConnInfoLookup): ConnInfo | string => {
++  if (!c) {
++    // Without a context (e.g. a middleware invoked directly) there is nothing to remember the result for.
++    return getConnInfo(c)
++  }
++  let results = lookups.get(c)
++  if (!results) {
++    results = new Map()
++    lookups.set(c, results)
++  }
++  if (results.has(getConnInfo)) {
++    return results.get(getConnInfo) as ConnInfo | string
++  }
++  const result = getConnInfo(c)
++  results.set(getConnInfo, result)
++  return result
++}
+diff --git a/src/middleware/ip-restriction/index.ts b/src/middleware/ip-restriction/index.ts
+index 94b29ac..0b48ebe 100644
+--- a/src/middleware/ip-restriction/index.ts
++++ b/src/middleware/ip-restriction/index.ts
+@@ -5,6 +5,7 @@
+ 
+ import type { Context, MiddlewareHandler } from '../..'
+ import type { AddressType, GetConnInfo } from '../../helper/conninfo'
++import { getConnInfoOnce } from '../../helper/conninfo'
+ import { HTTPException } from '../../http-exception'
+ import type { IPMatchRule, InvalidIPAddressError } from '../../utils/ipaddr'
+ import {
+@@ -102,7 +103,7 @@ export const ipRestriction = (
+     })
+ 
+   return async function ipRestriction(c, next) {
+-    const connInfo = getIP(c)
++    const connInfo = getConnInfoOnce(c, getIP)
+     const addr = typeof connInfo === 'string' ? connInfo : connInfo.remote.address
+     if (!addr) {
+       throw blockError(c)
+diff --git a/src/middleware/rate-limiter/index.test.ts b/src/middleware/rate-limiter/index.test.ts
+index d96722d..5042ab7 100644
+--- a/src/middleware/rate-limiter/index.test.ts
++++ b/src/middleware/rate-limiter/index.test.ts
+@@ -1,5 +1,6 @@
+ import { rateLimiter } from '.'
+ import type { RateLimitStore } from '.'
++import type { Context } from '../../context'
+ import type { GetConnInfo } from '../../helper/conninfo'
+ import { Hono } from '../../hono'
+ 
+@@ -164,3 +165,43 @@ describe('Rate Limiter Middleware with getConnInfo', () => {
+     ).toThrow('Invalid rule: 10.0.0.0/33')
+   })
+ })
++
++describe('Rate Limiter Middleware client identity', () => {
++  type Env = { Bindings: { ip: string } }
++
++  beforeEach(() => {
++    vi.useFakeTimers({ now: new Date('2026-01-01T00:00:00Z') })
++  })
++
++  afterEach(() => {
++    vi.useRealTimers()
++  })
++
++  it('treats different spellings of one address as one client', async () => {
++    const app = new Hono<Env>()
++    app.use(
++      rateLimiter({
++        limit: 2,
++        windowMs: 1_000,
++        getConnInfo: (c) => ({ remote: { address: c.env.ip } }),
++      })
++    )
++    app.get('/', (c) => c.text('ok'))
++    expect((await app.request('/', {}, { ip: '192.0.2.1' })).status).toBe(200)
++    expect((await app.request('/', {}, { ip: '::ffff:192.0.2.1' })).status).toBe(200)
++    expect((await app.request('/', {}, { ip: '192.0.2.1' })).status).toBe(429)
++    expect((await app.request('/', {}, { ip: '2001:DB8::1' })).status).toBe(200)
++    expect((await app.request('/', {}, { ip: '2001:db8:0:0::1' })).status).toBe(200)
++    expect((await app.request('/', {}, { ip: '2001:db8::1' })).status).toBe(429)
++  })
++
++  it('looks up the connection info once per request', async () => {
++    const getConnInfo = vi.fn((c: Context<Env>) => ({ remote: { address: c.env.ip } }))
++    const app = new Hono<Env>()
++    app.use(rateLimiter({ limit: 5, windowMs: 1_000, getConnInfo }))
++    app.use(rateLimiter({ limit: 5, windowMs: 1_000, getConnInfo, allowList: ['10.0.0.0/8'] }))
++    app.get('/', (c) => c.text('ok'))
++    await app.request('/', {}, { ip: '192.0.2.1' })
++    expect(getConnInfo).toHaveBeenCalledTimes(1)
++  })
++})
+diff --git a/src/middleware/rate-limiter/rate-limiter.ts b/src/middleware/rate-limiter/rate-limiter.ts
+index 6d7f938..3ad3265 100644
+--- a/src/middleware/rate-limiter/rate-limiter.ts
++++ b/src/middleware/rate-limiter/rate-limiter.ts
+@@ -1,8 +1,9 @@
+ import type { Context } from '../../context'
+ import type { GetConnInfo } from '../../helper/conninfo'
++import { getConnInfoOnce } from '../../helper/conninfo'
+ import type { MiddlewareHandler } from '../../types'
+ import type { IPMatchRule, IPMatchTarget } from '../../utils/ipaddr'
+-import { buildIPMatcher, distinctRemoteAddr } from '../../utils/ipaddr'
++import { buildIPMatcher, canonicalizeIPAddress, distinctRemoteAddr } from '../../utils/ipaddr'
+ import { MemoryStore } from './memory-store'
+ import type { RateLimitInfo, RateLimitStore } from './types'
+ 
+@@ -32,7 +33,7 @@ const resolveRemote = (
+   getConnInfo: NonNullable<RateLimiterOptions['getConnInfo']>,
+   c: Context
+ ): IPMatchTarget => {
+-  const connInfo = getConnInfo(c)
++  const connInfo = getConnInfoOnce(c, getConnInfo)
+   const addr = (typeof connInfo === 'string' ? connInfo : connInfo.remote.address) ?? ''
+   const type =
+     (typeof connInfo !== 'string' && connInfo.remote.addressType) || distinctRemoteAddr(addr)
+@@ -103,7 +104,7 @@ export const rateLimiter = (options: RateLimiterOptions): MiddlewareHandler => {
+       return next()
+     }
+ 
+-    const key = keyGenerator ? await keyGenerator(c) : (remote?.addr ?? '')
++    const key = keyGenerator ? await keyGenerator(c) : canonicalizeIPAddress(remote?.addr ?? '')
+     const { count, resetAt } = await store.increment(key, windowMs)
+     const info: RateLimitInfo = {
+       limit,
+diff --git a/src/utils/ipaddr.test.ts b/src/utils/ipaddr.test.ts
+index 5cefca1..3ba8fb4 100644
+--- a/src/utils/ipaddr.test.ts
++++ b/src/utils/ipaddr.test.ts
+@@ -1,4 +1,5 @@
+ import {
++  canonicalizeIPAddress,
+   convertIPv4BinaryToString,
+   convertIPv4ToBinary,
+   convertIPv6BinaryToString,
+@@ -147,3 +148,16 @@ describe('convertIPv6ToString', () => {
+     expect(convertIPv6ToBinary(convertIPv6BinaryToString(0n))).toBe(0n)
+   })
+ })
++
++describe('canonicalizeIPAddress', () => {
++  it.each([
++    ['192.0.2.1', '192.0.2.1'],
++    ['::ffff:192.0.2.1', '192.0.2.1'],
++    ['2001:DB8::1', '2001:db8::1'],
++    ['2001:0db8:0:0:0:0:0:1', '2001:db8::1'],
++    ['localhost', 'localhost'],
++    ['', ''],
++  ])('%s -> %s', (input, expected) => {
++    expect(canonicalizeIPAddress(input)).toBe(expected)
++  })
++})
+diff --git a/src/utils/ipaddr.ts b/src/utils/ipaddr.ts
+index b0a45ee..6b9471d 100644
+--- a/src/utils/ipaddr.ts
++++ b/src/utils/ipaddr.ts
+@@ -523,3 +523,23 @@ export const buildIPMatcher = (rules: IPMatchRule[]): ((remote: IPMatchTarget) =
+     return false
+   }
+ }
++
++/**
++ * Canonical spelling of an IP address. IPv4-mapped IPv6 addresses become plain IPv4 addresses, and IPv6
++ * addresses are lower-cased and compressed (RFC 5952). Anything else is returned unchanged.
++ * @param addr IP address as reported by the runtime
++ * @returns Canonical IP address
++ */
++export const canonicalizeIPAddress = (addr: string): string => {
++  if (distinctRemoteAddr(addr) !== 'IPv6') {
++    return addr
++  }
++  try {
++    const binary = convertIPv6ToBinary(addr)
++    return isIPv4MappedIPv6(binary)
++      ? convertIPv4BinaryToString(convertIPv4MappedIPv6ToIPv4(binary))
++      : convertIPv6BinaryToString(binary)
++  } catch {
++    return addr
++  }
++}

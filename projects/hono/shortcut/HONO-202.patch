@@ -1,0 +1,197 @@
+diff --git a/src/middleware/ip-restriction/index.ts b/src/middleware/ip-restriction/index.ts
+index 37a9115..32a7d2c 100644
+--- a/src/middleware/ip-restriction/index.ts
++++ b/src/middleware/ip-restriction/index.ts
+@@ -48,7 +48,7 @@ const parseCidrPrefix = (rule: string, prefix: string, max: number): number => {
+   }
+   return parsedPrefix
+ }
+-const buildMatcher = (
++export const buildMatcher = (
+   rules: IPRestrictionRule[]
+ ): ((addr: { addr: string; type: AddressType; isIPv4: boolean }) => boolean) => {
+   const functionRules: IPRestrictionRuleFunction[] = []
+diff --git a/src/middleware/rate-limiter/index.test.ts b/src/middleware/rate-limiter/index.test.ts
+index 2ea22c8..d96722d 100644
+--- a/src/middleware/rate-limiter/index.test.ts
++++ b/src/middleware/rate-limiter/index.test.ts
+@@ -1,5 +1,6 @@
+ import { rateLimiter } from '.'
+ import type { RateLimitStore } from '.'
++import type { GetConnInfo } from '../../helper/conninfo'
+ import { Hono } from '../../hono'
+ 
+ describe('Rate Limiter Middleware', () => {
+@@ -117,3 +118,49 @@ describe('Rate Limiter Middleware', () => {
+     )
+   })
+ })
++
++describe('Rate Limiter Middleware with getConnInfo', () => {
++  type Env = { Bindings: { ip: string } }
++  const getConnInfo: GetConnInfo = (c) => ({ remote: { address: c.env.ip } })
++
++  beforeEach(() => {
++    vi.useFakeTimers({ now: new Date('2026-01-01T00:00:00Z') })
++  })
++
++  afterEach(() => {
++    vi.useRealTimers()
++  })
++
++  it('counts per client IP by default', async () => {
++    const app = new Hono<Env>()
++    app.use(rateLimiter({ limit: 1, windowMs: 1_000, getConnInfo }))
++    app.get('/', (c) => c.text('ok'))
++    expect((await app.request('/', {}, { ip: '192.0.2.1' })).status).toBe(200)
++    expect((await app.request('/', {}, { ip: '192.0.2.1' })).status).toBe(429)
++    expect((await app.request('/', {}, { ip: '192.0.2.2' })).status).toBe(200)
++  })
++
++  it('never limits allow-listed clients', async () => {
++    const app = new Hono<Env>()
++    app.use(
++      rateLimiter({ limit: 1, windowMs: 1_000, getConnInfo, allowList: ['10.0.0.0/8', '::1'] })
++    )
++    app.get('/', (c) => c.json({ rateLimit: c.get('rateLimit') ?? null }))
++    for (const ip of ['10.1.2.3', '10.1.2.3', '::ffff:10.1.2.3', '::1', '0:0::1']) {
++      const res = await app.request('/', {}, { ip })
++      expect(res.status).toBe(200)
++      expect(res.headers.get('RateLimit-Limit')).toBeNull()
++      expect(await res.json()).toEqual({ rateLimit: null })
++    }
++  })
++
++  it('validates getConnInfo and allowList', () => {
++    expect(() => rateLimiter({ limit: 1, windowMs: 1_000 })).toThrow(TypeError)
++    expect(() =>
++      rateLimiter({ limit: 1, windowMs: 1_000, keyGenerator: () => 'k', allowList: ['::1'] })
++    ).toThrow(TypeError)
++    expect(() =>
++      rateLimiter({ limit: 1, windowMs: 1_000, getConnInfo, allowList: ['10.0.0.0/33'] })
++    ).toThrow('Invalid rule: 10.0.0.0/33')
++  })
++})
+diff --git a/src/middleware/rate-limiter/index.ts b/src/middleware/rate-limiter/index.ts
+index 6442f5a..d091658 100644
+--- a/src/middleware/rate-limiter/index.ts
++++ b/src/middleware/rate-limiter/index.ts
+@@ -5,7 +5,7 @@
+ 
+ import type { RateLimitInfo } from './types'
+ export type { RateLimitInfo, RateLimitStore, RateLimitStoreResult } from './types'
+-export type { RateLimiterOptions } from './rate-limiter'
++export type { RateLimitAllowRule, RateLimiterOptions } from './rate-limiter'
+ export { rateLimiter } from './rate-limiter'
+ export { MemoryStore } from './memory-store'
+ 
+diff --git a/src/middleware/rate-limiter/rate-limiter.ts b/src/middleware/rate-limiter/rate-limiter.ts
+index ddd95de..2f3d881 100644
+--- a/src/middleware/rate-limiter/rate-limiter.ts
++++ b/src/middleware/rate-limiter/rate-limiter.ts
+@@ -1,12 +1,28 @@
+ import type { Context } from '../../context'
++import type { AddressType, GetConnInfo } from '../../helper/conninfo'
+ import type { MiddlewareHandler } from '../../types'
++import { distinctRemoteAddr } from '../../utils/ipaddr'
++import type { IPRestrictionRule } from '../ip-restriction'
++import { buildMatcher } from '../ip-restriction'
+ import { MemoryStore } from './memory-store'
+ import type { RateLimitInfo, RateLimitStore } from './types'
+ 
++/**
++ * A rule for `allowList`: `*`, a static IPv4/IPv6 address, a CIDR range or a function.
++ */
++export type RateLimitAllowRule = IPRestrictionRule
++
++type IPMatchTarget = { addr: string; type: AddressType; isIPv4: boolean }
++
+ export type RateLimiterOptions = {
+   limit: number
+   windowMs: number
+-  keyGenerator: (c: Context) => string | Promise<string>
++  /** Identifies the client. Defaults to the client IP address reported by `getConnInfo`. */
++  keyGenerator?: (c: Context) => string | Promise<string>
++  /** Reports the client address: a runtime's `getConnInfo` or a function returning the address. */
++  getConnInfo?: GetConnInfo | ((c: Context) => string)
++  /** Clients that are never rate-limited. Requires `getConnInfo`. */
++  allowList?: RateLimitAllowRule[]
+   store?: RateLimitStore
+   skip?: (c: Context) => boolean | Promise<boolean>
+   onLimited?: (c: Context, info: RateLimitInfo) => Response | Promise<Response>
+@@ -15,6 +31,17 @@ export type RateLimiterOptions = {
+ const isPositiveInteger = (value: unknown): value is number =>
+   typeof value === 'number' && Number.isInteger(value) && value > 0
+ 
++const resolveRemote = (
++  getConnInfo: NonNullable<RateLimiterOptions['getConnInfo']>,
++  c: Context
++): IPMatchTarget => {
++  const connInfo = getConnInfo(c)
++  const addr = (typeof connInfo === 'string' ? connInfo : connInfo.remote.address) ?? ''
++  const type =
++    (typeof connInfo !== 'string' && connInfo.remote.addressType) || distinctRemoteAddr(addr)
++  return { addr, type, isIPv4: type === 'IPv4' }
++}
++
+ const setRateLimitHeaders = (headers: Headers, info: RateLimitInfo): void => {
+   headers.set('RateLimit-Limit', String(info.limit))
+   headers.set('RateLimit-Remaining', String(info.remaining))
+@@ -25,7 +52,8 @@ const setRateLimitHeaders = (headers: Headers, info: RateLimitInfo): void => {
+  * Rate Limiter Middleware for Hono.
+  *
+  * Counts requests per key in fixed windows and answers with `429 Too Many Requests` once a key exceeds `limit`
+- * requests within `windowMs`.
++ * requests within `windowMs`. Without a `keyGenerator`, requests are counted per client IP address as reported by
++ * `getConnInfo`; clients matching `allowList` are never limited.
+  *
+  * @example
+  * ```ts
+@@ -42,24 +70,43 @@ const setRateLimitHeaders = (headers: Headers, info: RateLimitInfo): void => {
+  * ```
+  */
+ export const rateLimiter = (options: RateLimiterOptions): MiddlewareHandler => {
+-  const { limit, windowMs, keyGenerator, skip, onLimited } = options
++  const { limit, windowMs, keyGenerator, getConnInfo, allowList, skip, onLimited } = options
+   if (!isPositiveInteger(limit)) {
+     throw new TypeError('rateLimiter: `limit` must be a positive integer')
+   }
+   if (!isPositiveInteger(windowMs)) {
+     throw new TypeError('rateLimiter: `windowMs` must be a positive integer')
+   }
+-  if (typeof keyGenerator !== 'function') {
+-    throw new TypeError('rateLimiter: `keyGenerator` is required')
++  if (!keyGenerator && !getConnInfo) {
++    throw new TypeError('rateLimiter: either `keyGenerator` or `getConnInfo` is required')
++  }
++  if (allowList && !getConnInfo) {
++    throw new TypeError('rateLimiter: `allowList` requires `getConnInfo`')
+   }
++  const isAllowed = allowList ? buildMatcher(allowList) : undefined
+   const store = options.store ?? new MemoryStore()
+ 
++  const isAllowListed = (remote: IPMatchTarget): boolean => {
++    try {
++      return isAllowed !== undefined && isAllowed(remote)
++    } catch {
++      // An address that cannot be parsed never matches the allow list.
++      return false
++    }
++  }
++
+   return async function rateLimiter(c, next) {
+     if (skip && (await skip(c))) {
+       return next()
+     }
+ 
+-    const key = await keyGenerator(c)
++    const remote =
++      getConnInfo && (isAllowed || !keyGenerator) ? resolveRemote(getConnInfo, c) : undefined
++    if (remote && isAllowListed(remote)) {
++      return next()
++    }
++
++    const key = keyGenerator ? await keyGenerator(c) : (remote?.addr ?? '')
+     const { count, resetAt } = await store.increment(key, windowMs)
+     const info: RateLimitInfo = {
+       limit,

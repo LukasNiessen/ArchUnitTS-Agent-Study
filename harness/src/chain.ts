@@ -1,11 +1,11 @@
-import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { combineTokens, runSession, type SessionMetrics } from './agents.ts';
 import { ciFeedbackPrompt, runCi, type CiResult } from './ci.ts';
-import { EVAL_TMP_ROOT, LIMITS, MODELS, RAW_ROOT, loadProject, type RunSpec } from './config.ts';
+import { LIMITS, MODELS, RAW_ROOT, loadProject, type RunSpec } from './config.ts';
 import { evaluateSnapshot } from './evaluate.ts';
 import { ensureDir, log, readJson, sh, writeJson } from './util.ts';
-import { cloneForEval, createWorkspace, git, resetTo, snapshot, type Workspace } from './workspace.ts';
+import { createWorkspace, git, resetTo, snapshot, type Workspace } from './workspace.ts';
 
 export class RateLimitError extends Error {
 	harness: string;
@@ -46,7 +46,7 @@ export function loadState(spec: RunSpec): RunState {
 		error: null,
 	});
 }
-const saveState = (s: RunState) => writeJson(statePath(s.spec.runId), s);
+export const saveState = (s: RunState) => writeJson(statePath(s.spec.runId), s);
 
 export function ticketPrompt(ticketMarkdown: string): string {
 	return [
@@ -181,19 +181,6 @@ export async function runChain(spec: RunSpec, enqueueEval: (job: EvalJob) => voi
 		saveState(state);
 		log(`[${spec.runId}] t${k}: done in ${(wallMs / 60000).toFixed(1)} min, CI ${ci.passed ? 'green' : 'red'} after ${round} rounds`);
 
-		// off-path evaluation on an APFS clone
-		const evalDir = join(EVAL_TMP_ROOT, `${spec.runId}-t${k}`, project.dirName);
-		rmSync(join(EVAL_TMP_ROOT, `${spec.runId}-t${k}`), { recursive: true, force: true });
-		await cloneForEval(dir, evalDir, `t${k}`);
-		enqueueEval(async () => {
-			try {
-				await evaluateSnapshot({ project, evalDir, ticketIndex: k, outDir: join(tdir, 'eval') });
-			} catch (e) {
-				writeJson(join(tdir, 'eval', 'eval-error.json'), { error: String((e as Error)?.stack ?? e) });
-			} finally {
-				rmSync(join(EVAL_TMP_ROOT, `${spec.runId}-t${k}`), { recursive: true, force: true });
-			}
-		});
 	}
 
 	// archive the workspace history (without node_modules) for post-hoc analysis
@@ -201,5 +188,33 @@ export async function runChain(spec: RunSpec, enqueueEval: (job: EvalJob) => voi
 	state.status = 'done';
 	state.finishedAt = new Date().toISOString();
 	saveState(state);
+	// Evaluate after the agent work is over, in the workspace itself (no clones, no leakage risk: no agent runs here any more).
+	enqueueEval(() => evaluateChain(spec));
 	return state;
+}
+
+/**
+ * Evaluate every completed ticket snapshot of a chain that has no eval.json yet, in the chain's own workspace:
+ * check out t<k>, evaluate (hidden tests are injected and removed again), restore the final snapshot.
+ * Must only run when no agent is working in this workspace.
+ */
+export async function evaluateChain(spec: RunSpec): Promise<void> {
+	const project = loadProject(spec.project);
+	const state = loadState(spec);
+	const dir = state.workspace?.dir;
+	if (!dir || !existsSync(dir)) throw new Error(`no workspace for ${spec.runId}`);
+	const done = state.tickets.filter((t) => t.status === 'done');
+	for (const t of done) {
+		const outDir = join(runDir(spec.runId), `t${t.index}`, 'eval');
+		if (existsSync(join(outDir, 'eval.json'))) continue;
+		await resetTo(dir, `t${t.index}`);
+		try {
+			await evaluateSnapshot({ project, evalDir: dir, ticketIndex: t.index, outDir });
+		} catch (e) {
+			writeJson(join(outDir, 'eval-error.json'), { error: String((e as Error)?.stack ?? e) });
+		}
+	}
+	const last = done.at(-1);
+	await resetTo(dir, last ? `t${last.index}` : 't0');
+	log(`[${spec.runId}] evaluated ${done.length} snapshots`);
 }

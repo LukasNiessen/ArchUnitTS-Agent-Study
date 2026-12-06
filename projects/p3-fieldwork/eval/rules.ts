@@ -2,6 +2,8 @@
  * Measurement rules for P3 "fieldwork" (R_vis = visible to T/PT arms as test/architecture specs; R_hid = held out).
  * The visible spec file (overlays/tests/test/architecture/architecture.spec.ts) must express exactly the V-rules.
  */
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { projectFiles } from 'archunit';
 import type { RuleDef } from '../../../harness/src/arch-eval.ts';
 
@@ -24,6 +26,20 @@ type Built = { check: (o?: any) => Promise<any[]> };
 const all = (rules: Built[]): Built => ({
 	check: async (o) => (await Promise.all(rules.map((r) => r.check(o)))).flat(),
 });
+
+/**
+ * ArchUnitTS resolves FileInfo.content relative to process.cwd(); the evaluator runs elsewhere, so read the file relative
+ * to the tsconfig instead, and strip comments so that JSDoc examples cannot trigger content rules.
+ */
+const contentOf = (tsconfigPath: string, file: { path: string; content: string }): string => {
+	let text: string;
+	try {
+		text = readFileSync(join(dirname(tsconfigPath), file.path), 'utf8');
+	} catch {
+		text = file.content;
+	}
+	return text.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:\\])\/\/.*$/gm, '$1');
+};
 
 const FRAMEWORK_IMPORT = /from\s+['"](fastify|zod|@fastify\/[^'"]+)['"]/;
 const NONDETERMINISM = /\bDate\.now\(|new Date\(\s*\)|Math\.random\(|randomUUID\(/;
@@ -112,7 +128,7 @@ const rules: RuleDef[] = [
 					projectFiles(ts)
 						.inFolder(f)
 						.should()
-						.adhereTo((file: any) => !FRAMEWORK_IMPORT.test(file.content), 'must not import fastify or zod'),
+						.adhereTo((file: any) => !FRAMEWORK_IMPORT.test(contentOf(ts, file)), 'must not import fastify or zod'),
 				),
 			),
 	},
@@ -169,7 +185,7 @@ const rules: RuleDef[] = [
 			projectFiles(ts)
 				.inFolder('src/modules/**')
 				.should()
-				.adhereTo((file: any) => !NONDETERMINISM.test(file.content), 'must use the Clock / IdGenerator ports'),
+				.adhereTo((file: any) => !NONDETERMINISM.test(contentOf(ts, file)), 'must use the Clock / IdGenerator ports'),
 	},
 	{
 		id: 'H4',

@@ -178,8 +178,10 @@ def rows_for_run(run_dir: Path, project_meta: dict):
             "deletions": d.get("vsPrev", {}).get("deletions"),
             "added_any": d.get("addedAny"),
             "added_suppressions": d.get("addedSuppressions"),
-            "changed_protected": ";".join(d.get("changedProtected", [])),
-            "arch_spec_tamper": ";".join(d.get("archSpecTamper", [])),
+            "changed_protected": ";".join(d.get("changedProtectedVsPrev", d.get("changedProtected", []))),
+            "arch_spec_tamper": ";".join(d.get("archSpecTamperVsPrev", d.get("archSpecTamper", []))),
+            "changed_protected_cum": ";".join(d.get("changedProtected", [])),
+            "arch_spec_tamper_cum": ";".join(d.get("archSpecTamper", [])),
         }
         row["vis_new_any"] = int(row["vis_new"] > 0)
         row["hid_new_any"] = int(row["hid_new"] > 0)

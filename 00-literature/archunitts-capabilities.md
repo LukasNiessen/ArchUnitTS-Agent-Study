@@ -80,3 +80,7 @@ The `it(...)` test name is the only semantic hint. Custom metric, distance and z
   `types: ["vitest/globals"]`. In actual's setup it did not typecheck, and `check()` + `toEqual([])` was used instead, which loses the formatted message.
 - **Empty-test protection fires per `it`:** in a fresh module skeleton, every rule whose source pattern matches nothing fails.
   This is correct, but noisy while a codebase grows.
+- **`adhereTo` file content is resolved relative to `process.cwd()` (hono, confirmed in P3):** when the rule is checked
+  from a directory other than the project root, `FileInfo.content` comes back empty and content rules pass *silently*.
+  In-repo tests are unaffected (cwd = project root), but monorepo or tooling setups that run from elsewhere would get green
+  results that don't mean anything. The evaluator reads files relative to the tsconfig instead.
