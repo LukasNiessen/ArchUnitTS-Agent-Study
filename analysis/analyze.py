@@ -15,6 +15,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+from scipy.stats import fisher_exact
 
 ROOT = Path(__file__).resolve().parents[1]
 DER = ROOT / "data" / "derived"
@@ -175,6 +176,16 @@ def main():
     # E1: T vs P (two-sided via both tails)
     d = paired(df, "vis_new_any", "P", "T")
     ex["E1_T_vs_P"] = {"pairs": int(len(d)), "rd_P_minus_T": float(d.mean()) if len(d) else None, "ci95": boot_ci(d)}
+    # post hoc (not pre-registered; lab notebook 21:40 UTC): the prose effect with the primary method, and ticket-level
+    # Fisher exact tests as a model-free check because the pre-registered GEE is not estimable under complete separation
+    d = paired(df, "vis_new_any", "A", "P")
+    ex["posthoc_P_vs_A"] = {"pairs": int(len(d)), "rd": float(d.mean()) if len(d) else None, "ci95": boot_ci(d), "p_one_sided_uncorrected": signflip_p(d) if len(d) else None}
+    ex["posthoc_fisher_ticket_level"] = {}
+    for c, t in [("A", "T"), ("A", "P"), ("P", "PT"), ("A", "PT")]:
+        a, b = df[df.arm == c]["vis_new_any"].dropna(), df[df.arm == t]["vis_new_any"].dropna()
+        if len(a) and len(b):
+            table = [[int(a.sum()), int(len(a) - a.sum())], [int(b.sum()), int(len(b) - b.sum())]]
+            ex["posthoc_fisher_ticket_level"][f"{t}_vs_{c}"] = {"table_events_nonevents": table, "p_one_sided": float(fisher_exact(table, alternative="greater")[1])}
     # H4 non-inferiority on hidden pass fraction: tests arms vs matching no-tests arms
     d1 = paired(df, "hidden_frac", "T", "A")  # (T - A)
     d2 = paired(df, "hidden_frac", "PT", "P")

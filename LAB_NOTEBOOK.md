@@ -407,3 +407,24 @@ Times are UTC.
 - Affected snapshots (all projects, found by scanning every `hidden-report.json` for an empty `testResults`) have their old evaluation
   moved to `data/aborted/eval-empty-report/` and are evaluated again at concurrency 2 after the current batch. The pre-registered rule
   allows infrastructure failures to be re-run up to twice.
+
+## 2026-12-06 21:27 UTC: deferred evaluation complete
+- P3: 19:22–19:40 UTC at concurrency 2 on the idle machine (load average about 8 at the start). hono and immich: 19:41–21:26 UTC at
+  concurrency 4 (load average 70–160 during immich).
+- All 480 snapshots evaluated; no `eval-error.json`, no analyser errors. Every hidden run has status `ok`, and no run hit the timeout.
+- Exactly one empty hidden report in the whole set: `core__immich__PT__opus-5.5-high__r1` t2 (19:55 entry). Its old evaluation was moved
+  to `data/aborted/eval-empty-report/`. Re-evaluated alone at 21:26 with the fixed evaluator: status `ok` on the first attempt, t1 18/18
+  and t2 11/11. That confirms an infrastructure failure, not a candidate defect.
+- No `.claude/` path appears in any snapshot diff (checked across all 480 `diff.patch` files).
+
+## 2026-12-06 21:40 UTC: primary analysis run; GEE not estimable (deviation); post hoc checks added
+- Pre-registered primary test, core (96 chains, 384 tickets, 0 exclusions):
+  - **H1:** A 6/96 vs T 0/96, RD 6.25 pp (95% CI 2.1 to 10.4), one-sided p = 0.016, Holm p = 0.032. Supported.
+  - **H2:** P 0/96 vs PT 0/96. Not supported (no events in either arm).
+- **Deviation:** the pre-registered model-based estimate (GEE logistic `vis_any ~ tests * prose + model + ticket`) is not estimable.
+  Three of the four arms have zero events (complete separation), and the odds ratios diverge. It is reported as not estimable.
+  No substitute model is claimed as confirmatory.
+- **Post hoc additions** (labelled as such in `results*.json` and the paper):
+  - P vs A with the primary method (sign-flip on chain pairs, uncorrected): the same 6/96 vs 0/96, p = 0.015. Prose alone removed the
+    violations just as tests did.
+  - Ticket-level one-sided Fisher exact tests (they ignore clustering, so they are a model-free cross-check only).
