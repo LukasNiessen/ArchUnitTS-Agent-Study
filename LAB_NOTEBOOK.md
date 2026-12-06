@@ -17,3 +17,16 @@ Times are UTC.
   - Nested Claude Code runs must start from a clean environment: the desktop app exports ~30 CLAUDE_* variables
     (incl. CLAUDE_CODE_SIMPLE, which forces bare mode). An enterprise MCP config is present, so --strict-mcp-config is refused;
     MCP servers in it are unauthenticated and contribute no tools (verified per run from the init event).
+
+## 2026-12-06: P3 build stage 2; actual qualification
+- **P3 stage 1 done** (commit 6741c05: foundation + customers, 158 tests, ci about 3 s). Inventory and scheduling are being built in
+  parallel git worktrees (`wt-inventory`, `wt-scheduling`) by two subagents, to be merged afterwards.
+- **Instrument fix:** the vitest config includes only `test/**/*.test.ts`, so the arch overlay file was renamed from
+  `architecture.spec.ts` to `architecture.test.ts`. Otherwise it would silently never run in T/PT. Verified on a scratch copy:
+  `tsc` passes with `toPassAsync`, ESLint is clean, the 12 customers rules pass, and the other rules fail as empty tests, as expected
+  while the modules are missing. **Hidden acceptance tests must also be named `*.test.ts`.**
+- **actual (loot-core) qualification:** suitable with caveats (report: projects/_candidates/actual-qualification.md):
+  - 45k non-comment LOC; R_vis R1–R10 and R_hid H1–H6 pass at base with 13 known-debt exceptions.
+  - Tests take 100–113 s (22 s with `--maxWorkers=10`).
+  - It ships its own AGENTS.md, CLAUDE.md and .claude config, which would need normalising across arms.
+  - The decision between actual and immich waits for the immich report.

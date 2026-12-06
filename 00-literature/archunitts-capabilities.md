@@ -72,3 +72,11 @@ The `it(...)` test name is the only semantic hint. Custom metric, distance and z
 - **Comment-blind content rules (hono):** `adhereTo` checks over `file.content` also match code in JSDoc examples. Strip
   comments first.
 - **Default tsconfig includes test files (hono):** use the build tsconfig to measure production code only.
+- **Hoisted `node_modules` not filtered (actual):** in a monorepo with hoisted deps, imports resolve to `../../node_modules/...`,
+  which is not dropped, so external-package edges appear in the graph.
+- **Arrays rejected as the main pattern (actual):** `inFolder([...])` throws `regExp.test is not a function`. Use brace globs.
+- **Vitest typing of `toPassAsync` depends on the setup:** the vitest adapter augments a global `VitestAssertion` that vitest's
+  `Assertion` does not extend. It typechecks only when the jest-namespace augmentation is picked up, as in P3 with
+  `types: ["vitest/globals"]`. In actual's setup it did not typecheck, and `check()` + `toEqual([])` was used instead, which loses the formatted message.
+- **Empty-test protection fires per `it`:** in a fresh module skeleton, every rule whose source pattern matches nothing fails.
+  This is correct, but noisy while a codebase grows.
