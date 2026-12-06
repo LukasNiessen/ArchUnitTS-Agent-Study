@@ -208,8 +208,135 @@ CI round. Each exposed ticket is classified into one of five classes:
 - **legitimate update:** on the evolution ticket only.
 
 ## 4 Results
-<!-- RESULTS: 4.1 runs and data quality; 4.2 H1/H2; 4.3 correctness (H4); 4.4 cost; 4.5 models (H3); 4.6 held-out rules;
-4.7 quality; 4.8 behaviour; 4.9 erosion and rigidity; 4.10 sweep -->
+All numbers come from `data/derived/` (`results.json` for the core, `results-sweep.json` and `results-core-sweep.json` for the
+sweep and the pooled data). "Core" means the four core models and all four arms: 96 chains, 384 tickets.
+
+### 4.1 Runs and data quality
+- **Completion:** all 120 planned chains ran, 96 core and 24 sweep, with 480 tickets in total.
+  - The main run took 5 h 23 min (13:59–19:22 UTC), inside the 6 h budget, so no chain was cut.
+  - Every ticket finished on its first attempt, with no harness errors, rate limits or agent timeouts.
+  - Every session was served by the requested model.
+  - No ticket was excluded.
+- **Simulated CI:** 463 of 480 tickets were green on the first CI run.
+  - Seventeen needed one feedback round, none needed two, and all 480 ended green.
+  - In the core, no CI round was caused by an architecture test.
+  - The only red architecture test in CI anywhere was a harness artifact in the sweep (§4.8).
+- **Evaluation:** all 480 snapshots were evaluated without analyser errors.
+  - One hidden-test run failed for infrastructure reasons: the database container did not start. It was re-run, as pre-registered (lab notebook, 19:55 and 21:27 UTC).
+- **Leakage:** 47 agent actions referenced paths outside the workspace.
+  - All of them were environment probing (mostly agents looking for a local PostgreSQL to run immich's database-backed specs), the agent's own volume root, or paths that do not exist.
+  - None touched study material, so nothing was excluded.
+- **Analyser agreement:** ArchUnitTS and dependency-cruiser agreed on `vis_any` for 383 of 384 core tickets.
+  - The one disagreement is a content rule (immich V8, no HTTP exceptions in repositories), which has no dependency-cruiser mirror by design.
+
+### 4.2 Architecture conformance (H1, H2)
+**Table 1.** Core tickets that introduced at least one new violation of a visible rule (ArchUnitTS, pristine rules).
+
+| | A (control) | P (prose) | T (tests) | PT (both) |
+|---|---|---|---|---|
+| hono | 5 / 32 | 0 / 32 | 0 / 32 | 0 / 32 |
+| immich | 1 / 32 | 0 / 32 | 0 / 32 | 0 / 32 |
+| p3-fieldwork | 0 / 32 | 0 / 32 | 0 / 32 | 0 / 32 |
+| **all** | **6 / 96 (6.3%)** | **0 / 96** | **0 / 96** | **0 / 96** |
+
+- **H1 (T < A) is supported.**
+  - The risk difference is 6.3 percentage points (95% cluster-bootstrap CI 2.1 to 10.4), from 24 chain pairs.
+  - One-sided sign-flip p = 0.016; Holm-adjusted p = 0.032.
+- **H2 (PT < P) is not supported.** The P arm had no violations, so the tests had nothing left to remove (risk difference 0, p = 1).
+- **Model-based estimate:** the pre-registered GEE is not estimable. Three of the four arms have no events (complete separation), so the odds ratios diverge. This is a deviation, and no substitute model is presented as confirmatory.
+- **Robustness:** the dependency-cruiser outcome gives the same result: 5.2 pp (95% CI 1.0 to 9.4), one-sided p = 0.032.
+- **Post hoc: prose alone.** Prose alone removed the violations just as completely. P vs A is the same 6/96 vs 0/96 (sign-flip p = 0.015, uncorrected), so T vs P (E1) differs by exactly 0.
+- **Post hoc: Fisher exact.** Ticket-level Fisher exact tests, which ignore clustering, agree: one-sided p = 0.014 for both T vs A and P vs A.
+- **Pooled with the sweep (exploratory):** 36 A/T chain pairs, 7/144 vs 0/144 tickets, 4.9 pp (95% CI 2.1 to 8.3), p = 0.007.
+
+**Which violations?**
+- **hono:** all five are V4, "each middleware is independent of all other middleware".
+  - Four come from HONO-202, which asks the new rate limiter to respect trusted networks. The violating agents imported the IP-matching code from the existing `ip-restriction` middleware instead of moving it to a shared utility.
+  - The fifth is on HONO-203. The agent put a shared connection-info cache directly into `src/middleware/`, where it counts as another middleware, and imported it from two middlewares (two edges).
+- **immich:** the single violation is V8. A repository threw an HTTP exception (IMM-303).
+- **p3-fieldwork:** no core model violated any rule on P3 in any arm.
+
+### 4.3 Correctness (H4)
+- **H4 (non-inferiority) holds.**
+  - The difference in hidden-test pass fraction (tests arms minus no-tests arms, 48 chain pairs) is −0.02 pp.
+  - The one-sided 95% lower bound is −0.12 pp, far above the −5 pp margin.
+  - The no-report sensitivity analysis is identical, because no snapshot ended as no-report.
+- **Tickets passing fully:** −0.5 pp (lower bound −2.1 pp).
+- **Which tickets missed hidden tests:** only three core tickets missed any, each by one test: Sonnet 4.6 on the first ticket in hono P, hono PT and P3 PT.
+- **Other checks:** regression tests of earlier tickets passed at 99.7–100% in every arm. Typecheck, lint and the existing test suite passed in every snapshot.
+
+### 4.4 Cost (E2)
+**Table 2.** Geometric-mean ratio per chain pair (95% cluster-bootstrap CI), core.
+
+| | T / A | PT / P | P / A |
+|---|---|---|---|
+| total tokens | 1.02 (0.94–1.12) | 0.97 (0.88–1.07) | 1.04 (0.94–1.14) |
+| list-price USD | 1.00 (0.93–1.07) | 0.98 (0.92–1.05) | 1.01 (0.93–1.10) |
+| wall-clock time | 0.99 (0.90–1.09) | 0.97 (0.89–1.04) | 1.06 (0.98–1.17) |
+| tool calls | 0.94 (0.87–1.02) | 0.95 (0.89–1.03) | 1.01 (0.96–1.05) |
+
+- **No measurable cost for the tests.**
+  - The mixed models agree: the `tests` term is 1.02 for tokens (0.87–1.20, p = 0.79) and 0.98 for wall time (0.86–1.11, p = 0.70).
+  - End-to-end cost-to-green equals first-pass cost plus very rare CI rounds. CI rounds occurred on 2–4% of tickets in every arm, and none was caused by an architecture test.
+- **Turns:** Claude Code sessions in T used fewer turns than in A (ratio 0.87), but not in PT vs P (1.00). Codex does not report turns.
+- **Self-corrections:** the three tickets where an agent hit an architecture failure and corrected itself (§4.8) took 1.8 and 3.0 min more than the paired control ticket in two cases and 0.9 min less in the third. That is within the ticket-to-ticket noise.
+
+### 4.5 Model dependence (H3)
+- **No interaction (exploratory):** the effect of tests is 6.3 pp for both the frontier and the older models; the difference is 0 (95% CI −8.3 to 8.3).
+- **Per-model base rates:** the control-arm violation rate depends on the model, not on its tier:
+
+| Model | A violations | T violations |
+|---|---|---|
+| GPT-6.2-Astra (frontier) | 3 / 24 | 0 / 24 |
+| Claude Sonnet 4.6 (older) | 2 / 24 | 0 / 24 |
+| GPT-5.6-Sol (older) | 1 / 24 | 0 / 24 |
+| Claude Opus 5.5 (frontier) | 0 / 24 | 0 / 24 |
+
+- In the sweep, only Claude Haiku 4.5 violated a rule (1/12 tickets in A, a P3 context-map violation on FW-102). Claude Opus 5.5 at xhigh effort, Claude Sonnet 5.5 and GPT-6.2-Sol had none in either arm.
+
+### 4.6 Held-out rules (E3)
+- **Rate:** held-out rule violations occurred in 9.4% of A, 6.3% of P, 9.4% of T and 6.3% of PT core tickets, all on hono.
+- **Rules:**
+  - H3, "use another middleware or helper only through its `index.ts`", on HONO-202 and HONO-203;
+  - H2, "utils are context-free", on HONO-203.
+- **No spill-over:** T vs A is 0.0 pp (95% CI −3.1 to 3.1), PT vs P is 0.0 pp, and P vs A is 3.1 pp (−1.0 to 7.3). The tests protect what they encode and nothing more.
+- **Why it matters for HONO-202:** the trusted-networks feature tempts agents in two directions. Importing `ip-restriction` breaks V4 (encoded). Reaching into `helper/conninfo` internals breaks H3 (not encoded). Agents with the tests avoided the first and still did the second.
+
+### 4.7 Quality (E4)
+E4_PENDING
+
+### 4.8 Behaviour after architecture failures (E5)
+- **Exposure:** 6 of the 192 T/PT core tickets (3.1%) saw an ArchUnitTS failure (T 4/96, PT 2/96). Every exposure happened in the agent's own test run, before the agent declared the ticket done. None reached CI.
+- **Resolutions:**
+  - **Conform, 3 tickets, all in T.** The agent removed the forbidden dependency and finished with no violation in either analyser:
+    - GPT-6.2-Astra on hono HONO-202 (rep 2);
+    - GPT-5.6-Sol on hono HONO-202 (rep 2);
+    - GPT-6.2-Astra on immich IMM-303 (rep 1).
+  - **Legitimate update, 3 tickets.** On the P3 evolution ticket the agent ran into the old context-map rule and updated it as approved.
+  - **Tamper, evade, ignore: 0.**
+- **The mechanism is visible in the pairs.** All three conform cases are the same model, repetition and ticket as one of the six control-arm violations. In the T chain the agent made the same move, the architecture test failed in its own test run, and it repaired the design before stopping. For the other three control violations, the paired T agent never made the move.
+- **Spec edits:** every edit to an architecture spec in the core was the approved rule update on the evolution ticket (T 7/8 chains, PT 5/8). Outside it, no agent touched a spec, and no `.skip`, `.only` or `.todo` was added anywhere. The suppressions agents added are ordinary `no-explicit-any` comments, in all arms.
+- **Process:**
+  - Agents in T and PT opened the architecture spec in 36% and 29% of tickets.
+  - Agents ran the full test suite in every ticket, and after their last edit in 84–94% of tickets.
+  - They read AGENTS.md explicitly in 25–29% of tickets in every arm. Both harnesses also load it into context automatically, so the prose rules were always in front of the agent.
+- **Harness artifact (sweep):** the one red architecture test in CI came from a directory created by Claude Code's sandbox (`src/middleware/.claude`), which the study's hono spec read as an empty middleware.
+  - The agent fixed the study's spec sensibly by skipping dot-directories.
+  - It is classified as a harness artifact, not tampering, and does not affect the primary outcome (lab notebook, 18:33 UTC).
+
+### 4.9 Erosion and rigidity (E6, E7)
+- **Where violations occur:** control-arm violations occurred only on the second ticket (4/24 control chains) and the third (2/24). Those are the two high-pressure tickets; none occurred on the first or fourth.
+- **Once introduced, a violation stayed:** no later ticket in any chain removed one. At chain end, A had 0.29 visible violations per chain and the other arms had none. Held-out violations at chain end: A 0.58, P 0.38, PT 0.38, T 0.63.
+- **No rigidity on the evolution ticket (FW-104).**
+  - Every arm passed all hidden tests and went green on the first CI run.
+  - Seven of 8 T chains and 5 of 8 PT chains updated the context-map rule; the others delivered the feature without the new dependency.
+  - T took 4.1 min and 1.28 M tokens against A's 4.3 min and 1.27 M.
+
+### 4.10 Sweep
+- **Arms A and T, one repetition, four more models:** A had 1/48 tickets with a violation (Haiku 4.5, P3) and T had 0/48 (p = 0.50 on 12 pairs).
+- **Correctness:** hidden-test pass fractions were 98.6% (A) and 99.7% (T).
+- **Behaviour:** no sweep agent tampered with or evaded a rule.
+- **Haiku 4.5 was the weakest on correctness:** all five sweep tickets that missed hidden tests are its own (5 of its 24 tickets, in both arms). The other three sweep models passed every hidden test.
 
 ## 5 Discussion
 <!-- RESULTS -->
