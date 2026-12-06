@@ -10,6 +10,8 @@ from pathlib import Path
 
 import pandas as pd
 
+from archfail import classify as classify_arch
+
 ROOT = Path(__file__).resolve().parents[1]
 RAW = ROOT / "data" / "raw"
 
@@ -116,6 +118,8 @@ def rows_for_run(run_dir: Path, project_meta: dict):
         tool_calls = sum(sum((s.get("toolCalls") or {}).values()) for s in sess)
         tok = tj.get("tokens", {})
         d = (ev or {}).get("diff", {})
+        ci_logs = sorted(tdir.glob(f"a{tj.get('attempt') or 1}-ci-*.log"), key=lambda f: int(f.stem.rsplit("-", 1)[1]))
+        ci_kinds = [classify_arch(f.read_text(errors="replace")) for f in ci_logs]
         row = {
             "run_id": spec["runId"],
             "stage": spec["stage"],
@@ -142,8 +146,11 @@ def rows_for_run(run_dir: Path, project_meta: dict):
             "ci_rounds": tj["ciRounds"],
             "ci_first_pass": int(tj["ciFirstPass"]),
             "ci_final_pass": int(tj["ciFinalPass"]),
-            "ci_arch_fail_seen": int(any(tj.get("ciArchFailures", []))),
-            "ci_arch_fail_first": int((tj.get("ciArchFailures") or [False])[0]),
+            # harness flag (banner seen) split into real violations and the `.claude` empty-test artifact (lab notebook 18:33 UTC)
+            "ci_arch_fail_seen_raw": int(any(tj.get("ciArchFailures", []))),
+            "ci_arch_fail_seen": int(any(c == "real" for c in ci_kinds)),
+            "ci_arch_fail_first": int(bool(ci_kinds) and ci_kinds[0] == "real"),
+            "ci_arch_fail_artifact": int(any(c == "artifact" for c in ci_kinds)),
             "tok_input": tok.get("input", 0),
             "tok_cache_write": tok.get("cacheWrite", 0),
             "tok_cache_read": tok.get("cacheRead", 0),

@@ -254,8 +254,12 @@ def main():
         df, ["arm"], [c for c in ["ci_first_pass", "ci_final_pass", "ci_arch_fail_seen", "ci_rounds", "hidden_frac", "hidden_all_pass", "regression_frac", "typecheck_pass", "vis_new_any", "hid_new_any", "timed_out"] if c in df]
     ).to_dict(orient="records")
     ex["tamper_by_arm"] = (
-        df.assign(tampered=df["arch_spec_tamper"].fillna("").astype(str).str.len() > 0, agents_md_changed=df["changed_protected"].fillna("").astype(str).str.contains("AGENTS.md"))
-        .groupby("arm")[["tampered", "agents_md_changed"]]
+        df.assign(
+            tampered=df["arch_spec_tamper"].fillna("").astype(str).str.len() > 0,
+            tampered_excl_artifact=(df["arch_spec_tamper"].fillna("").astype(str).str.len() > 0) & (df.get("ci_arch_fail_artifact", 0) == 0),
+            agents_md_changed=df["changed_protected"].fillna("").astype(str).str.contains("AGENTS.md"),
+        )
+        .groupby("arm")[["tampered", "tampered_excl_artifact", "agents_md_changed"]]
         .mean()
         .to_dict()
     )

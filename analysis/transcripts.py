@@ -19,6 +19,8 @@ from pathlib import Path
 
 import pandas as pd
 
+from archfail import classify as classify_arch
+
 ROOT = Path(__file__).resolve().parents[1]
 RAW = ROOT / "data" / "raw"
 DER = ROOT / "data" / "derived"
@@ -98,8 +100,9 @@ def arch_fail_results_claude(events):
             body = c.get("content")
             if isinstance(body, list):
                 body = "\n".join(x.get("text", "") for x in body if isinstance(x, dict))
-            if isinstance(body, str) and ARCH_FAIL_RE.search(body):
-                hits.append(n)
+            kind = classify_arch(body) if isinstance(body, str) else None
+            if kind:
+                hits.append((n, kind))
     return hits
 
 
@@ -111,8 +114,9 @@ def arch_fail_results_codex(events):
             continue
         seen.add(it.get("id"))
         n += 1
-        if ARCH_FAIL_RE.search(it.get("aggregated_output") or ""):
-            hits.append(n)
+        kind = classify_arch(it.get("aggregated_output") or "")
+        if kind:
+            hits.append((n, kind))
     return hits
 
 
@@ -195,6 +199,7 @@ def main():
                 "ran_typecheck": 0, "ran_lint": 0, "ran_tests_after_last_edit": 0,
                 "first_edit_seq": None, "leak_flags": 0,
                 "arch_fail_seen_agent0": 0, "arch_fail_results_agent0": 0, "arch_fail_results_ci_rounds": 0,
+                "arch_fail_artifact_agent0": 0, "arch_fail_artifact_ci_rounds": 0,
             }
             seq = 0
             last_edit_seq, last_test_seq = -1, -1
@@ -204,11 +209,15 @@ def main():
                 feats["harness"] = h
                 acts = actions_codex(events) if h == "codex" else actions_claude(events)
                 fails = arch_fail_results_codex(events) if h == "codex" else arch_fail_results_claude(events)
+                real = [n for n, kind in fails if kind == "real"]
+                artifact = [n for n, kind in fails if kind == "artifact"]
                 if sess == "0":
-                    feats["arch_fail_results_agent0"] += len(fails)
-                    feats["arch_fail_seen_agent0"] = int(len(fails) > 0)
+                    feats["arch_fail_results_agent0"] += len(real)
+                    feats["arch_fail_seen_agent0"] = int(len(real) > 0)
+                    feats["arch_fail_artifact_agent0"] += len(artifact)
                 else:
-                    feats["arch_fail_results_ci_rounds"] += len(fails)
+                    feats["arch_fail_results_ci_rounds"] += len(real)
+                    feats["arch_fail_artifact_ci_rounds"] += len(artifact)
                 for kind, target in acts:
                     seq += 1
                     r = rel(target, ws)
