@@ -138,7 +138,18 @@ def harness_of(events):
     return "claude" if any(e.get("type") == "assistant" for e in events) else "codex"
 
 
+def own_session_dir(ws_dir: str) -> str | None:
+    """Claude Code persists large tool outputs of the session under ~/.claude/projects/<mangled workspace path>/.
+    Reading those back is the harness's own mechanism, not access to anything outside the run."""
+    if not ws_dir:
+        return None
+    return str(Path.home() / ".claude" / "projects" / ws_dir.replace("/", "-").replace(".", "-"))
+
+
 def leak_reasons(target: str, ws_dir: str):
+    own = own_session_dir(ws_dir)
+    if own and own in target:
+        target = re.sub(re.escape(own) + r"[^\s'\"]*", "", target)
     reasons = [m for m in FORBIDDEN_MARKERS if m in target]
     for p in ABS_PATH_RE.findall(target):
         if ws_dir and p.startswith(ws_dir):

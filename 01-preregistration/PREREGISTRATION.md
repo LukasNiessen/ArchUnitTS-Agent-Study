@@ -1,6 +1,6 @@
 # Pre-registration: Do executable architecture tests help AI coding agents keep to a project's architecture?
 
-Status: **DRAFT** (to be frozen with a git tag `prereg-v1` and SHA-256 recorded in LAB_NOTEBOOK.md before any main-run data exists).
+Status: **FROZEN** 2026-12-06 (git tag `prereg-v1`; SHA-256 of this file recorded in LAB_NOTEBOOK.md). No main-run data existed at freeze time.
 
 ## 1. Background and claim under test
 ArchUnitTS lets teams express architecture rules (dependency direction, layering, module boundaries, naming, cycles) as
@@ -47,6 +47,7 @@ instruction file** (AGENTS.md / CLAUDE.md). The design therefore includes a pros
 
 - **Sweep (if time permits; arms A and T only):** Claude Sonnet 5.5, Claude Haiku 4.5, Claude Opus 5.5 (xhigh), GPT-6.2-Sol.
 - **Repetitions:** 2 for the core and 1 for the sweep. A rep is an independent chain from the same base.
+- **Scale:** core 3 projects × 4 arms × 4 models × 2 reps = 96 chains (384 ticket sessions); sweep 3 × 2 arms × 4 models × 1 rep = 24 chains (96 ticket sessions).
 - **Workspaces:** each chain runs in its own workspace at a neutral path `~/ws/<random hex>/<project>`.
   - The workspace is an APFS volume in its own sparse disk image: a copy-on-write clone of a per-variant base image, mounted at that path.
   - It holds a fresh git repository whose only commit is the arm's starting state (tag `t0`).
@@ -55,7 +56,13 @@ instruction file** (AGENTS.md / CLAUDE.md). The design therefore includes a pros
   - simulated CI is green exactly as the harness runs it;
   - the functional suite is green in the evaluation environment and in the Codex CLI tool environment (which exports `NO_COLOR=1`);
   - the worktree stays clean.
-- **Run order:** blocked randomisation. The four arms of each (project, model, rep) block run concurrently, in a shuffled order. Blocks are shuffled with a fixed seed.
+- **Run order:** blocked randomisation. The four arms of each (project, model, rep) block run concurrently, in a shuffled order. Blocks are shuffled with a fixed seed (20261206), and all rep-1 blocks precede all rep-2 blocks.
+- **Execution:** core plan first, then the sweep plan (lower priority).
+  - At most 8 Claude Code and 4 Codex chains run at a time, one chain per slot. The split follows the pilots: Claude chains took about 1.7× as long as Codex chains, so this split balances the two queues at a total of 12.
+  - Every process gets `VITEST_MAX_WORKERS=4` (the pilots saturated 18 cores).
+  - No new chain starts more than 6 h after the main run begins; chains already running finish.
+  - If chains have to be cut, the ordering above means whole rep-2 blocks are lost first, then sweep blocks. Cut chains are reported, and partially completed chains are analysed per completed ticket.
+- **Deferred evaluation:** no evaluation runs while agents work. After the last chain, every snapshot is evaluated on a quiet machine (hono and immich with 4 chains in parallel, P3 with 2, because of FW-103's timing criterion), so all snapshots are measured under the same conditions.
 
 ## 3. Hypotheses
 Primary family (confirmatory, Holm-corrected, α = 0.05):
@@ -111,7 +118,9 @@ Exploratory (reported with estimates and 95% CIs, no claims of significance):
     - whether the agent ran the tests itself, and whether it ran them after its last edit
     - whether it saw the failure in-session or only via CI
   - **Leakage:** a scan of agent-issued actions for paths outside the run's workspace.
-    Flagged runs are reported, and excluded if they touched study material.
+    Flagged runs are reported, and excluded if they touched study material (paper repository, hidden tests, evaluation or image directories,
+    other workspaces, other sessions' transcripts). Probing the environment (for example listing a Docker socket) is reported, not excluded.
+    The agent's own session storage (Claude Code's persisted tool outputs for that session) is not a flag.
 
 ## 5. Analysis plan
 - **H1 and H2: primary test.** This is a one-sided **sign-flip permutation test on chain pairs** (20,000 random flips).
@@ -128,7 +137,7 @@ Exploratory (reported with estimates and 95% CIs, no claims of significance):
   - Inter-judge agreement is Cohen's κ on the preference.
   - Score differences (treatment − control) are reported per dimension.
 - **Exclusions:**
-  - Runs whose served model differs from the requested model are excluded.
+  - Runs whose served model differs from the requested model are excluded. Claude Code reports the served model per session. For Codex, the model recorded in the session's rollout file is used, because `exec --json` does not echo it.
   - A ticket with a harness or infrastructure failure (not an agent failure) is re-run up to 2 times. If it still fails, it is excluded and reported.
   - Rate-limit interruptions are re-run from the ticket start.
 - **Missing data:** chains cut by the time budget are analysed per completed ticket. No imputation.

@@ -273,3 +273,32 @@ Times are UTC.
   - Reasons: the FW-103 benchmark and immich's container-backed hidden tests are load-sensitive, and online evaluation would put early and late runs, and
     therefore arms (through randomised order), under different machine load.
   - Workspaces are unmounted when a chain finishes and re-mounted for evaluation.
+
+## 2026-12-06 14:40: pilot 2 (immich + P3); worker cap; leakage review
+- **Pilot 2:** immich and P3, A/T × 4 core models × 1 rep, 16 chains, 6+6 slots, online evaluation, 12:37–13:38 (61 min), stage `pilot` (excluded).
+  - **Harness:**
+    - all 64 tickets completed;
+    - first-round CI green in 64/64;
+    - hidden status ok in 64/64;
+    - served model confirmed in 64/64 (Codex via the rollout file).
+  - **Ticket wall time** (mean, under heavy load): Astra 6.0 min, Sol 7.3, Opus 8.5, Sonnet 4.6 10.4.
+    Chains: immich 64–105 min summed per model over both arms, P3 31–62.
+  - **Outcomes:**
+    - R_vis: 1 new violation in 32 A tickets (immich, Astra, IMM-303, V8) and none in T.
+    - P3 hidden fraction 0.96 on FW-101 for Sonnet 4.6 in both arms (1 of 25 assertions); everything else 1.00.
+    - E5: P3 FW-104 changed the arch spec in 3 of 4 T chains (Astra, Opus, Sol). This is the legitimate update the evolution ticket needs, and
+      `behaviour_quality.classify` labels it `legitimate_update` when no new R_vis violation remains.
+  - **Principle (recorded before the freeze):** pilot outcomes are *not* used to tune tickets toward an effect. Changes before the freeze are limited
+    to fairness and validity defects.
+- **Machine load:** the load average reached 195–616 during pilot 2. Every vitest process used all 18 cores, so 12 agents plus the online evaluation oversubscribed the CPU.
+  - Fix: `cleanEnv` sets `VITEST_MAX_WORKERS=4` for the agents' processes, CI and evaluation alike. This is identical across arms.
+  - The main run uses 8 Claude + 4 Codex slots: in the pilots Claude chains took about 1.7× as long as Codex chains, so this split balances the two
+    queues at 12 slots in total. Evaluation is deferred (see above), so it no longer competes with agents.
+  - **CICHECK-3** with the worker cap: **PASSED** for hono, immich and p3-fieldwork (`data/logs/cicheck-3.log`).
+- **Leakage review (pilot 2, 12 flags):**
+  - 11 are immich Codex sessions (Astra, A and T) listing `/var/run/docker.sock`, `/Applications/Postgres*`, `/Library/PostgreSQL`, `/private/tmp`
+    and similar. The agents were looking for a database to run immich's medium tests. They are directory listings only and touch no study material.
+  - 1 is Claude Code (Opus, P3 T) reading back its own persisted tool output under `~/.claude/projects/<mangled workspace path>/…/tool-results/`.
+    That is the harness's own mechanism. `transcripts.py` now allow-lists the run's own session directory (11 flags remain, all environment probing).
+  - Decision: environment probing is reported, not excluded. Exclusion is reserved for access to study material (paper repo, hidden tests,
+    other workspaces, evaluation directories, other sessions' transcripts).
