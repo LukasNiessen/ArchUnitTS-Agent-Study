@@ -437,3 +437,19 @@ Times are UTC.
   - 3 are hallucinated paths that do not exist (Sonnet 4.6 ×2, Haiku 4.5 ×1).
   - No action references the study repository, hidden tests, evaluation or image directories, another workspace, or session storage.
 - Served-model check: every session served the requested model, so 0 exclusions. Infrastructure errors: 0. Agent timeouts: 0.
+
+## 2026-12-06 22:45 UTC: data versioned; privacy redaction; P3 source archived
+- **Redaction.** Claude Code gives agents the logged-in account's email as context. In 7 ticket transcripts (Haiku 4.5 ×6 in the sweep,
+  Sonnet 4.6 ×1 in the core) agents used it to set a git identity or to commit. None of those commands took effect: every
+  `git config` write was blocked by the sandbox ("could not lock config file … Operation not permitted") and every `git commit`
+  was refused by the permission system ("no approval surface"). The address is replaced by `redacted-email@example.invalid` in those
+  7 transcripts, their 7 `metrics.json` and `data/derived/transcript_actions.csv` (110 replacements, JSON re-validated). No analysis
+  input depends on it.
+- **Versioned:** all transcripts, metrics, CI logs (`a*-ci-*.log`; `build_dataset.py` reads them, so they are un-ignored),
+  evaluation results and diffs, derived data, judge outputs, set-aside runs and run logs.
+- **Not versioned:** the 162 snapshot bundles (313 MB of already-compressed packfiles). They stay on disk beside the data. The
+  per-ticket `diff.patch` files replay each chain from its base.
+- **P3 source:** `projects/p3-fieldwork/p3-fieldwork-base.tar.gz` is `git archive` of the P3 repo at tag `base`, which is exactly what
+  `prepare-base.sh` consumes, so P3 can be rebuilt without its separate repository.
+- Report page: the quality table's CIs moved to a second line, and coinciding line-end labels in the erosion chart were merged. No
+  number changed.

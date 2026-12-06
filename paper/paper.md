@@ -1,6 +1,6 @@
 # Do executable architecture tests keep AI coding agents on the architecture? A controlled study with ArchUnitTS
 
-*Draft. Results sections are filled in from `data/derived/` after the main runs.*
+*Draft of 2026-12-06. Every number comes from `data/derived/`, which the scripts in `analysis/` produce from the raw data.*
 
 ## Abstract
 Coding agents can be told about a project's architecture in prose (AGENTS.md) or held to it by executable architecture tests in
