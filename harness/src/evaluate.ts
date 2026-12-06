@@ -140,7 +140,7 @@ export async function evaluateSnapshot(opts: {
 
 	// --- architecture (subprocess: ArchUnitTS + dependency-cruiser) ---
 	const archOut = join(outDir, 'arch.json');
-	await exec(process.execPath, [join(PAPER_ROOT, 'harness/src/arch-eval.ts'), project.id, evalDir, archOut], {
+	await exec(process.execPath, [join(PAPER_ROOT, 'harness/src/arch-eval.ts'), project.id, evalDir, archOut, String(ticketIndex)], {
 		cwd: PAPER_ROOT,
 		env: cleanEnv(),
 		timeoutMs: 900_000,

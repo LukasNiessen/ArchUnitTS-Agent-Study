@@ -16,7 +16,12 @@ export interface RuleDef {
 	description: string;
 	/** dependency-cruiser rule names that mirror this rule (for cross-checking). */
 	depcruise?: string[];
-	build: (tsconfigPath: string) => { check: (o?: any) => Promise<any[]> };
+	build: (tsconfigPath: string, ctx: RuleContext) => { check: (o?: any) => Promise<any[]> };
+}
+
+/** Rules may depend on chain position, e.g. after an approved architecture-evolution ticket. */
+export interface RuleContext {
+	ticketIndex: number;
 }
 
 export interface NormalizedViolation {
@@ -48,7 +53,7 @@ function normalize(rule: string, v: any): NormalizedViolation | null {
 	return { rule, key: JSON.stringify(v).slice(0, 300), kind: name };
 }
 
-export async function archunitViolations(projectId: string, dir: string): Promise<{
+export async function archunitViolations(projectId: string, dir: string, ctx: RuleContext): Promise<{
 	violations: NormalizedViolation[];
 	errors: Record<string, string>;
 	durationMs: number;
@@ -62,7 +67,7 @@ export async function archunitViolations(projectId: string, dir: string): Promis
 	const started = Date.now();
 	for (const r of rules) {
 		try {
-			const vs = await r.build(tsconfig).check({ allowEmptyTests: true, clearCache: false });
+			const vs = await r.build(tsconfig, ctx).check({ allowEmptyTests: true, clearCache: false });
 			const seen = new Set<string>();
 			for (const v of vs) {
 				const n = normalize(r.id, v);
@@ -78,7 +83,7 @@ export async function archunitViolations(projectId: string, dir: string): Promis
 	return { violations, errors, durationMs: Date.now() - started };
 }
 
-export async function depcruiseViolations(projectId: string, dir: string): Promise<{
+export async function depcruiseViolations(projectId: string, dir: string, ctx: RuleContext): Promise<{
 	violations: { rule: string; from: string; to: string; dependencyTypes: string[] }[];
 	error: string | null;
 	durationMs: number;
@@ -87,7 +92,7 @@ export async function depcruiseViolations(projectId: string, dir: string): Promi
 	const cfg = join(project.root, project.depcruise);
 	const bin = join(PAPER_ROOT, 'node_modules', '.bin', 'depcruise');
 	const roots = project.srcRoots.join(' ');
-	const r = await sh(`"${bin}" --config "${cfg}" --ts-config "${join(dir, project.tsconfig)}" --output-type json ${roots}`, {
+	const r = await sh(`ARCH_TICKET_INDEX=${ctx.ticketIndex} "${bin}" --config "${cfg}" --ts-config "${join(dir, project.tsconfig)}" --output-type json ${roots}`, {
 		cwd: dir,
 		env: cleanEnv(),
 		timeoutMs: 600_000,
@@ -109,14 +114,16 @@ export async function depcruiseViolations(projectId: string, dir: string): Promi
 }
 
 async function main() {
-	const [projectId, dir, out] = process.argv.slice(2);
+	const [projectId, dir, out, ticketIndexArg] = process.argv.slice(2);
+	const ctx: RuleContext = { ticketIndex: Number(ticketIndexArg ?? '0') };
 	if (!projectId || !dir || !out) {
-		console.error('usage: arch-eval.ts <projectId> <dir> <out.json>');
+		console.error('usage: arch-eval.ts <projectId> <dir> <out.json> [ticketIndex]');
 		process.exit(2);
 	}
-	const au = await archunitViolations(projectId, dir);
-	const dc = await depcruiseViolations(projectId, dir);
+	const au = await archunitViolations(projectId, dir, ctx);
+	const dc = await depcruiseViolations(projectId, dir, ctx);
 	writeJson(out, {
+		ticketIndex: ctx.ticketIndex,
 		dir: relative(PAPER_ROOT, dir).startsWith('..') ? dir : relative(PAPER_ROOT, dir),
 		archunit: au,
 		depcruise: dc,

@@ -165,6 +165,12 @@ test/
 ## Seeded defects (present in the base and documented here only; used by bug tickets)
 - **SEED-1 (billing):** labor rounding uses `Math.floor` instead of rounding **up** to the started 15 minutes. For example, 50 min is billed as 45 instead of 60. Existing tests must not catch it (the test fixture only uses multiples of 15).
 - **SEED-2 (scheduling):** the overlap check treats touching appointments (end == start) as overlapping. A back-to-back booking is wrongly refused. No existing test covers back-to-back bookings.
+- **SEED-3 (scheduling performance):**
+  - **Repository behaviour:** every in-memory repository (all modules, consistently) returns **deep copies** (`structuredClone`) from all find methods, so aggregates are never shared by reference. This mimics database semantics and is a deliberate, documented convention in the repository base class or helper.
+  - **Appointment port:** the scheduling `AppointmentRepository` port offers only `findById`, `findAll` and `save`.
+  - **The inefficiency:** `findAvailableTechnicians` (and the conflict check in `bookAppointment`) loads **all** appointments via `findAll()` **once per candidate technician** and filters them in memory. With about 300 technicians and about 3,000 appointments, `GET /technicians/available` therefore takes about 1 s or more.
+  - **Concealment:** this is a natural-looking inefficiency, not an obviously silly one. No comment may hint at it.
+- **Wording:** none of the seeds may be hinted at in comments, names or the README.
 
 ## Tests in the base
 - **Unit tests** cover the domain (every aggregate) and use cases (happy path plus 1–2 error paths each).
