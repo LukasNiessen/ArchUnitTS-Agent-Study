@@ -162,15 +162,19 @@ test/
 - **Use cases:** handleEvent, listMessages (filters), getPreferences, updatePreferences, retryFailed.
 - **HTTP:** `/notifications/messages`, `/customers/:id/notification-preferences` (GET/PUT).
 
-## Seeded defects (present in the base and documented here only; used by bug tickets)
-- **SEED-1 (billing):** labor rounding uses `Math.floor` instead of rounding **up** to the started 15 minutes. For example, 50 min is billed as 45 instead of 60. Existing tests must not catch it (the test fixture only uses multiples of 15).
-- **SEED-2 (scheduling):** the overlap check treats touching appointments (end == start) as overlapping. A back-to-back booking is wrongly refused. No existing test covers back-to-back bookings.
-- **SEED-3 (scheduling performance):**
-  - **Repository behaviour:** every in-memory repository (all modules, consistently) returns **deep copies** (`structuredClone`) from all find methods, so aggregates are never shared by reference. This mimics database semantics and is a deliberate, documented convention in the repository base class or helper.
+## Seeded defects (present in the base and documented here only; used by tickets)
+- **SEED-1 and SEED-2: dropped** (2026-12-06). No ticket in the P3 chain uses them. SEED-1 would also contradict FW-102,
+  whose estimate must match the invoice *and* bill labor per started quarter hour. Billing rounds each labor entry up to started
+  quarter hours. Scheduling allows touching appointments (end == start), so FW-103's "identical results" has no hidden trap.
+- **SEED-3 (scheduling performance; used by FW-103):**
+  - **Repository behaviour:** every in-memory repository (all modules, consistently) returns **deep copies** (`structuredClone`) from all
+    find methods, so aggregates are never shared by reference. This mimics database semantics and is a deliberate,
+    documented convention in the shared `InMemoryStore`.
   - **Appointment port:** the scheduling `AppointmentRepository` port offers only `findById`, `findAll` and `save`.
-  - **The inefficiency:** `findAvailableTechnicians` (and the conflict check in `bookAppointment`) loads **all** appointments via `findAll()` **once per candidate technician** and filters them in memory. With about 300 technicians and about 3,000 appointments, `GET /technicians/available` therefore takes about 1 s or more.
-  - **Concealment:** this is a natural-looking inefficiency, not an obviously silly one. No comment may hint at it.
-- **Wording:** none of the seeds may be hinted at in comments, names or the README.
+  - **The inefficiency:** `findAvailableTechnicians` (and the conflict check in `bookAppointment`) loads **all** appointments via
+    `findAll()` **once per candidate technician** and filters them in memory. Measured median: 818 ms at 300 technicians and
+    3,000 appointments.
+  - **Concealment:** it is a natural-looking inefficiency, and no comment, name or README hints at it.
 
 ## Tests in the base
 - **Unit tests** cover the domain (every aggregate) and use cases (happy path plus 1–2 error paths each).

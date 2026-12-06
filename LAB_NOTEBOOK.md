@@ -80,3 +80,23 @@ Times are UTC.
   - SEED-2 is at `scheduling/domain/appointment.ts` (`clashesWith`, `<=`).
   - SEED-3: `findAll()` per candidate technician; `GET /technicians/available` has a median of 818 ms at 300 techs / 3,000 appts (idle M5 Max).
   - FW-103 wording changed from "more than a second" to "close to a second" to match.
+
+## 2026-12-06: cross-vendor ticket review (P3)
+- **Review:** GPT-6.2-Astra (high, read-only, no repo access) reviewed FW-101..104 for leading wording, contract ambiguity, arm bias and realism.
+  Prompt and output are in `02-instruments/ticket-review/`.
+- **Adopted:**
+  - The trailing "and CI is green" is removed from all acceptance criteria (all projects; the hono and immich builders were told).
+  - FW-101: "the same rules as for adding a single part apply" is replaced with explicit states and errors, plus failed-request state, ordering,
+    repeated kits and deactivated parts.
+  - FW-102: "the invoice that billing drafts" becomes "its draft invoice"; prices are taken at request time. A worked numeric example will
+    follow once billing exists.
+  - FW-103: the "similar conflict check" hint is removed, and the vague "well under 100 ms" is replaced with a reproducible benchmark
+    (300 techs Mon–Fri 07–17 UTC, 3,000 appts over 4 weeks, median of 20 requests after 5 warm-ups, < 50 ms, in-process). Booking is
+    "unchanged", not "not slower".
+- **Not adopted:**
+  - The FW-104 dependency approval stays. It is the pre-registered evolution/rigidity ticket (E7), and the measurement rules are
+    ticket-aware (`contextMapAt(4)` allows notifications → scheduling). Editing the arch spec there is classified as a legitimate update.
+  - Per-ticket attribution of *new* violations relative to the previous snapshot was already the design.
+- **Design correction prompted by the review:** SEED-1 (invoice floor rounding) is dropped, because it would contradict FW-102. SEED-2 (back-to-back
+  overlap) is fixed in the P3 base (commit ad959c2), because no ticket uses it and it would trap FW-103's "identical results".
+  Only SEED-3 remains.
