@@ -60,3 +60,23 @@ Times are UTC.
   - It records agent actions per ticket: AGENTS.md / arch-spec reads, test runs, arch-spec edits, and tests run after the last edit.
   - It runs a leakage scan over agent-issued actions only. Validated on the recorded mechanics fixtures: all 3 escape probes are flagged
     (1 outside write and 1 outside read for Claude, 1 outside read for Codex).
+
+## 2026-12-06: harness smoke tests (stage `smoke`, excluded from all analyses)
+- **p0-smoke** is a toy 2-ticket project (domain/app/infra, rules V1, V2, H1).
+  - Plan `smoke1` ran 4 arms × {haiku-5.5, luna-6}: 8 chains, 16 ticket-sessions in 5 min with 4 + 4 slots. Every stage of the
+    pipeline ran: workspace clone + overlays, session, CI, snapshot, eval clone, typecheck, functional tests, hidden tests
+    (3/3 and 2/2 + regressions), arch-eval with both tools, and the bundle.
+  - The served model always matched the request, and the leakage scan found 0 flags in 176 agent actions.
+- **Bug found and fixed:** `node_modules` was tracked in workspace git repos, so the vitest cache appeared in every diff and snapshots
+  had to scan all deps. Fix: `createWorkspace` writes `.git/info/exclude` (node_modules/, dist/, coverage/, .vite/, .vitest/,
+  .turbo/, *.tsbuildinfo). It is invisible to the agent and identical across arms. `build/` is deliberately not excluded, because hono keeps sources there.
+- **CI-feedback path:** project `p0-smoke-ci`'s harness CI command fails exactly once per workspace with a lint-style message.
+  - All 4 chains (A/T × haiku/luna) went red once, were resumed in the same session or thread with the CI log tail, and ended green.
+  - Token accounting: Claude sums its sessions; Codex uses the last cumulative thread total. Diffs now contain only source files.
+- **Measurement check:** I injected a direct domain→infra import and an app→infra *re-export* into a copy of a finished workspace.
+  ArchUnitTS reports only the direct import; dependency-cruiser reports both. The barrel loophole is real, and the cross-check catches it.
+- **Codex "turns"** = exec turns (1 per session), not steps. Cross-vendor process comparisons use tool calls / actions instead.
+- **P3:** inventory (126 tests) and scheduling (123 tests) are merged; main has 407 tests and CI is green.
+  - SEED-2 is at `scheduling/domain/appointment.ts` (`clashesWith`, `<=`).
+  - SEED-3: `findAll()` per candidate technician; `GET /technicians/available` has a median of 818 ms at 300 techs / 3,000 appts (idle M5 Max).
+  - FW-103 wording changed from "more than a second" to "close to a second" to match.

@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { cpSync, existsSync, readdirSync, statSync } from 'node:fs';
+import { cpSync, existsSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { WS_ROOT, armHasProse, armHasTests, type Arm, type ProjectConfig } from './config.ts';
 import { ensureDir, sh } from './util.ts';
@@ -56,6 +56,12 @@ export async function createWorkspace(project: ProjectConfig, arm: Arm): Promise
 		...(armHasTests(arm) ? applyOverlay(project.overlays.tests, dir) : []),
 	];
 	await git(dir, 'init -q -b main');
+	// Keep dependencies and build/test caches out of snapshots and diffs regardless of the project's own .gitignore.
+	// .git/info/exclude is not part of the working tree, so it is invisible to the agent and identical across arms.
+	writeFileSync(
+		join(dir, '.git', 'info', 'exclude'),
+		['node_modules/', 'dist/', 'coverage/', '.vite/', '.vitest/', '.turbo/', '*.tsbuildinfo', '.DS_Store', ''].join('\n'),
+	);
 	await git(dir, 'add -A');
 	await git(dir, 'commit -q -m "Initial commit"');
 	await git(dir, 'tag t0');
