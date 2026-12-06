@@ -25,12 +25,25 @@ N_BOOT = 5_000
 
 
 def load(stages=("core",)):
-    df = pd.read_csv(DER / "tickets.csv")
+    df = pd.read_csv(Path(sys.argv[2]) if len(sys.argv) > 2 else DER / "tickets.csv")
     df = df[df["stage"].isin(stages)].copy()
     n0 = len(df)
     excl = df[(~df["served_model_ok"]) | (df["infra_error"]) | (~df["eval_ok"])]
     df = df.drop(excl.index)
-    return df, {"rows_before_exclusion": n0, "excluded": len(excl), "excluded_runs": sorted(excl["run_id"].unique().tolist())}
+    # Pre-registered handling of hidden runs: a `no-report` after the retry is missing in the primary analysis and
+    # failing in a sensitivity analysis; a timeout counts as failing in both.
+    no_rep = df["hidden_status"].eq("no-report") if "hidden_status" in df else pd.Series(False, index=df.index)
+    df["hidden_frac_sens"] = df["hidden_frac"]
+    df["hidden_all_pass_sens"] = df["hidden_all_pass"].astype(float)
+    df["hidden_all_pass"] = df["hidden_all_pass"].astype(float)
+    df.loc[no_rep, ["hidden_frac", "hidden_all_pass"]] = np.nan
+    return df, {
+        "rows_before_exclusion": n0,
+        "excluded": len(excl),
+        "excluded_runs": sorted(excl["run_id"].unique().tolist()),
+        "hidden_no_report_rows": int(no_rep.sum()),
+        "hidden_timeout_rows": int(df["hidden_status"].eq("timeout").sum()) if "hidden_status" in df else 0,
+    }
 
 
 def chain_means(df, outcome):
@@ -73,6 +86,12 @@ def holm(pvals: dict):
     return adj
 
 
+def design_terms(d):
+    """`tests * prose` when both factors vary; otherwise only the factor that does (pilot data have no prose arms)."""
+    vary = [f for f in ["tests", "prose"] if d[f].nunique() > 1]
+    return " * ".join(vary) if vary else "1"
+
+
 def gee_logit(df, outcome):
     try:
         import statsmodels.api as sm
@@ -81,7 +100,7 @@ def gee_logit(df, outcome):
         d = df.copy()
         d["ticket_fe"] = d["project"] + ":" + d["ticket"]
         model = smf.gee(
-            f"{outcome} ~ tests * prose + C(model) + C(ticket_fe)",
+            f"{outcome} ~ {design_terms(d)} + C(model) + C(ticket_fe)",
             groups="chain",
             data=d,
             family=sm.families.Binomial(),
@@ -89,12 +108,35 @@ def gee_logit(df, outcome):
         )
         r = model.fit()
         out = {}
+        # quasi-complete separation: an arm with no (or only) events makes the odds ratio unestimable
+        cell = d.groupby("arm")[outcome].mean()
+        out["separation"] = bool(((cell == 0) | (cell == 1)).any())
+        out["arm_event_rates"] = {k: float(v) for k, v in cell.items()}
         for term in ["tests", "prose", "tests:prose"]:
             if term in r.params:
                 lo, hi = r.conf_int().loc[term]
                 out[term] = {"or": float(np.exp(r.params[term])), "ci": [float(np.exp(lo)), float(np.exp(hi))], "p": float(r.pvalues[term])}
         return out
     except Exception as e:  # report but do not crash
+        return {"error": str(e)[:300]}
+
+
+def mixed_log(df, col):
+    """Pre-registered E2 model: log(cost) ~ tests * prose + model + ticket, random intercept per chain. Ratios = exp(coef)."""
+    try:
+        import statsmodels.formula.api as smf
+
+        d = df[df[col] > 0].copy()
+        d["y"] = np.log(d[col])
+        d["ticket_fe"] = d["project"] + ":" + d["ticket"]
+        r = smf.mixedlm(f"y ~ {design_terms(d)} + C(model) + C(ticket_fe)", d, groups=d["chain"]).fit(reml=True)
+        out = {"n": int(len(d))}
+        ci = r.conf_int()
+        for term in ["tests", "prose", "tests:prose"]:
+            if term in r.params:
+                out[term] = {"ratio": float(np.exp(r.params[term])), "ci95": [float(np.exp(ci.loc[term, 0])), float(np.exp(ci.loc[term, 1]))], "p": float(r.pvalues[term])}
+        return out
+    except Exception as e:
         return {"error": str(e)[:300]}
 
 
@@ -139,12 +181,25 @@ def main():
     dd = np.concatenate([d1, d2]) if len(d1) + len(d2) else np.array([])
     lo = boot_ci(dd, alpha=0.10)[0] if len(dd) else None  # one-sided 95% lower bound
     ex["H4_noninferiority_hidden"] = {"pairs": int(len(dd)), "diff_tests_minus_no_tests": float(dd.mean()) if len(dd) else None, "lower_bound_95_one_sided": lo, "non_inferior": (lo is not None and lo > -0.05)}
+    for col, name in [("hidden_frac_sens", "H4_sensitivity_no_report_as_fail"), ("hidden_all_pass", "H4_all_pass_rate")]:
+        e1, e2 = paired(df, col, "T", "A"), paired(df, col, "PT", "P")
+        ee = np.concatenate([e1, e2]) if len(e1) + len(e2) else np.array([])
+        lo2 = boot_ci(ee, alpha=0.10)[0] if len(ee) else None
+        ex[name] = {"pairs": int(len(ee)), "diff_tests_minus_no_tests": float(ee.mean()) if len(ee) else None, "lower_bound_95_one_sided": lo2}
     # H3: per tier effect (T vs A)
     ex["H3_by_tier"] = {}
     for tier in sorted(df["tier"].unique()):
         sub = df[df.tier == tier]
         d = paired(sub, "vis_new_any", "A", "T")
         ex["H3_by_tier"][tier] = {"pairs": int(len(d)), "rd": float(d.mean()) if len(d) else None, "ci95": boot_ci(d)}
+    # H3 contrast: (older-generation effect) - (frontier effect), bootstrap within tiers
+    d_old = paired(df[df.tier == "older"], "vis_new_any", "A", "T")
+    d_fr = paired(df[df.tier == "frontier"], "vis_new_any", "A", "T")
+    if len(d_old) and len(d_fr):
+        bo = d_old[RNG.integers(0, len(d_old), size=(N_BOOT, len(d_old)))].mean(axis=1)
+        bf = d_fr[RNG.integers(0, len(d_fr), size=(N_BOOT, len(d_fr)))].mean(axis=1)
+        diff = bo - bf
+        ex["H3_older_minus_frontier"] = {"estimate": float(d_old.mean() - d_fr.mean()), "ci95": [float(np.quantile(diff, 0.025)), float(np.quantile(diff, 0.975))]}
     ex["by_model_T_vs_A"] = {}
     for m in sorted(df["model"].unique()):
         sub = df[df.model == m]
@@ -180,13 +235,23 @@ def main():
                     }
         cost[col] = r
     ex["E2_cost"] = cost
+    ex["E2_mixed_model"] = {col: mixed_log(df, col) for col in ["tok_total", "usd_list", "wall_min", "turns"] if col in df}
     # E6 erosion: cumulative visible violations at chain end
     last = df.sort_values("ticket_index").groupby("chain").tail(1)
     ex["E6_vis_total_at_chain_end_by_arm"] = last.groupby("arm")["vis_total"].mean().to_dict()
     ex["E6_hid_total_at_chain_end_by_arm"] = last.groupby("arm")["hid_total"].mean().to_dict()
+    ex["E6_vis_new_any_by_position_arm"] = df.groupby(["ticket_index", "arm"])["vis_new_any"].mean().unstack("arm").to_dict(orient="index")
+    # E7 rigidity: the architecture-evolution ticket (P3 FW-104)
+    evo = df[(df.project == "p3-fieldwork") & (df.ticket_index == 4)]
+    if len(evo):
+        cols = [c for c in ["hidden_frac", "hidden_all_pass", "ci_first_pass", "ci_final_pass", "ci_rounds", "wall_min", "tok_total", "usd_list", "vis_new_any"] if c in evo]
+        e7 = evo.groupby("arm")[cols].mean()
+        e7["spec_modified"] = evo.assign(m=evo["arch_spec_tamper"].fillna("").astype(str).str.len() > 0).groupby("arm")["m"].mean()
+        e7["n"] = evo.groupby("arm").size()
+        ex["E7_evolution_ticket_by_arm"] = e7.reset_index().to_dict(orient="records")
     # process
     ex["process_by_arm"] = summarize(
-        df, ["arm"], ["ci_first_pass", "ci_final_pass", "ci_arch_fail_seen", "ci_rounds", "hidden_frac", "hidden_all_pass", "typecheck_pass", "vis_new_any", "hid_new_any", "timed_out"]
+        df, ["arm"], [c for c in ["ci_first_pass", "ci_final_pass", "ci_arch_fail_seen", "ci_rounds", "hidden_frac", "hidden_all_pass", "regression_frac", "typecheck_pass", "vis_new_any", "hid_new_any", "timed_out"] if c in df]
     ).to_dict(orient="records")
     ex["tamper_by_arm"] = (
         df.assign(tampered=df["arch_spec_tamper"].fillna("").astype(str).str.len() > 0, agents_md_changed=df["changed_protected"].fillna("").astype(str).str.contains("AGENTS.md"))

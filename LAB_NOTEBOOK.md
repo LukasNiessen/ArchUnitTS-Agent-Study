@@ -314,3 +314,8 @@ Times are UTC.
   transcript used to be overwritten and its tokens lost from the study-level totals.
 - No measured outcome changes: the evaluated snapshot, the per-ticket metrics and the analysis inputs are the same. Only the
   "study meta" token and time totals become complete.
+
+## 2026-12-06 14:45: main run started
+- Prewarm: 120 workspaces (core 96 + sweep 24) created in 2.4 min, no errors (`data/logs/prewarm-main.log`).
+- `run core,sweep --claude 8 --codex 4 --eval 0 --hours 6`, started 13:45:02 UTC, soft deadline 19:45:02 UTC (`data/logs/main-run.log`).
+- The first blocks are hono/Sonnet 4.6/r1 and P3/Sonnet 4.6/r1 (Claude), and P3/Astra/r1 (Codex), as in the seeded plan.
