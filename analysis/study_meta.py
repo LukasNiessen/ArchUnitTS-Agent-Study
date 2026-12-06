@@ -69,12 +69,14 @@ def agent_sessions():
             interrupted = ".interrupted-" in f.name
             add(by_stage[stage], m, mk, interrupted)
             add(by_stage_model[f"{stage}|{mk}"], m, mk, interrupted)
-            chains[stage].add(run)
-            if f.name.startswith("a") and "-agent-0.metrics.json" in f.name and not interrupted:
-                tickets[stage] += 1
-    for s in by_stage:
-        by_stage[s]["chains"] = len(chains[s])
-        by_stage[s]["ticket_attempts"] = tickets[s]
+            for key in (stage, f"{stage}|{mk}"):
+                chains[key].add(run)
+                if "-agent-0.metrics.json" in f.name and not interrupted:
+                    tickets[key] += 1
+    for acc in (by_stage, by_stage_model):
+        for s in acc:
+            acc[s]["chains"] = len(chains[s])
+            acc[s]["ticket_attempts"] = tickets[s]
     return dict(by_stage), dict(by_stage_model)
 
 
@@ -141,24 +143,56 @@ def claude_transcript_usage(f: Path):
     return dict(tok), dict(models), len(seen)
 
 
+# USD per 1M tokens, recovered exactly (least squares, R^2 = 1.000) from Claude Code's own total_cost_usd over the study's
+# agent sessions; used only for sessions without a reported cost (the orchestrator and its subagents).
+CLAUDE_RATES = {
+    "claude-opus-5-5": {"input": 4.0, "cacheWrite": 8.0, "cacheRead": 0.2, "output": 20.0},
+    "claude-haiku-5-5": {"input": 0.1, "cacheWrite": 0.2, "cacheRead": 0.01, "output": 0.5},
+    "claude-sonnet-5-5": {"input": 2.0, "cacheWrite": 4.0, "cacheRead": 0.1, "output": 10.0},
+}
+
+
+def transcript_usd(f: Path) -> float:
+    seen = {}
+    for line in f.read_text(errors="replace").splitlines():
+        try:
+            e = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        msg = e.get("message") or {}
+        if e.get("type") == "assistant" and isinstance(msg, dict) and "usage" in msg:
+            seen[msg.get("id") or id(e)] = (msg.get("model"), msg["usage"])
+    usd = 0.0
+    for model, u in seen.values():
+        r = CLAUDE_RATES.get(model, CLAUDE_RATES["claude-opus-5-5"])
+        usd += (
+            (u.get("input_tokens") or 0) * r["input"]
+            + (u.get("cache_creation_input_tokens") or 0) * r["cacheWrite"]
+            + (u.get("cache_read_input_tokens") or 0) * r["cacheRead"]
+            + (u.get("output_tokens") or 0) * r["output"]
+        ) / 1e6
+    return usd
+
+
 def orchestrator():
     main = ORCH_DIR / f"{ORCH_SESSION}.jsonl"
     out = {}
     if main.exists():
         tok, models, n = claude_transcript_usage(main)
-        out["main_session"] = {"assistant_messages": n, "tokens": tok, "models": models}
+        out["main_session"] = {"assistant_messages": n, "tokens": tok, "models": models, "usd_list": transcript_usd(main)}
     sub = ORCH_DIR / ORCH_SESSION / "subagents"
     if sub.exists():
-        agg, models, n, files = defaultdict(int), defaultdict(int), 0, 0
+        agg, models, n, files, usd = defaultdict(int), defaultdict(int), 0, 0, 0.0
         for f in sub.glob("agent-*.jsonl"):
             files += 1
+            usd += transcript_usd(f)
             tok, ms, k = claude_transcript_usage(f)
             n += k
             for a, b in tok.items():
                 agg[a] += b
             for a, b in ms.items():
                 models[a] += b
-        out["subagents"] = {"count": files, "assistant_messages": n, "tokens": dict(agg), "models": dict(models)}
+        out["subagents"] = {"count": files, "assistant_messages": n, "tokens": dict(agg), "models": dict(models), "usd_list": usd}
     return out
 
 
