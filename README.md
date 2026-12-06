@@ -3,7 +3,8 @@
 A pre-registered controlled experiment with ArchUnitTS 2.5.5, run on 2026-12-06. The question is whether architecture tests
 in the test suite and CI make coding agents keep to a project's architecture, and what they cost.
 
-- **Paper:** [paper/paper.md](paper/paper.md)
+- **Paper:** [paper/paper.pdf](paper/paper.pdf) (source [paper/paper.md](paper/paper.md)), the full pre-registered study report
+- **Companion paper for practitioners:** [paper/companion/guardrails.pdf](paper/companion/guardrails.pdf), *Guardrails, not guidelines*
 - **Interactive results:** [paper/report/report.html](paper/report/report.html) (reads `data.json`; `build_report.py` writes a
   self-contained `preview-<tag>.html`)
 - **Pre-registration:** [01-preregistration/PREREGISTRATION.md](01-preregistration/PREREGISTRATION.md), frozen as git tag `prereg-v1`
@@ -66,6 +67,10 @@ logged-in Claude Code 2.1.332 and Codex CLI 0.169.1, and macOS (workspaces are A
 
 ```bash
 npm ci
+# upstream clones at the pinned commits (prepare-base.sh reads projects/_candidates/<p>)
+git clone https://github.com/honojs/hono projects/_candidates/hono && git -C projects/_candidates/hono checkout 717dc17
+git clone --filter=blob:none --sparse https://github.com/immich-app/immich projects/_candidates/immich \
+  && git -C projects/_candidates/immich sparse-checkout set server && git -C projects/_candidates/immich checkout a703878
 # P3 without its repo: restore the tagged source from the archive
 mkdir -p projects/p3-fieldwork/repo && tar -xzf projects/p3-fieldwork/p3-fieldwork-base.tar.gz --strip-components=1 -C projects/p3-fieldwork/repo \
   && git -C projects/p3-fieldwork/repo init -q && git -C projects/p3-fieldwork/repo add -A && git -C projects/p3-fieldwork/repo commit -qm base && git -C projects/p3-fieldwork/repo tag base
@@ -82,6 +87,12 @@ node harness/src/judge.ts plan core,sweep && node harness/src/judge.ts run --con
 
 `npm run test:harness` runs the harness's own tests. Model IDs, efforts and harness flags are in `harness/src/config.ts` and
 `harness/src/agents.ts`; agent isolation (sandbox, setting sources, no MCP, no user config) is described in paper §3.5.
+
+## Building the PDFs
+`MDIT=<path to node_modules/markdown-it> bash paper/tools/build-pdfs.sh` renders both papers with headless Chrome.
+
+## Licenses
+Third-party material from hono (MIT) and immich (AGPL-3.0) keeps its license; see [NOTICE.md](NOTICE.md).
 
 ## Conflict of interest
 The ArchUnitTS author commissioned the study. A Claude model designed and ran it while Claude models were also subjects. The

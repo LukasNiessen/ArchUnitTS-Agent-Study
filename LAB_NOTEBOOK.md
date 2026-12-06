@@ -453,3 +453,15 @@ Times are UTC.
   `prepare-base.sh` consumes, so P3 can be rebuilt without its separate repository.
 - Report page: the quality table's CIs moved to a second line, and coinciding line-end labels in the erosion chart were merged. No
   number changed.
+
+## 2026-12-07 00:20 UTC: companion paper; per-judge quality split (post hoc, descriptive)
+- Companion paper `paper/companion/guardrails.html` (+ PDF) written for practitioners. It reports the pre-registered primary
+  comparison (T vs A) and links the full study report; the written-rules arms are stated in its limitations.
+- For it, the E4 judgements were split by judge for the A–T contrast only (`data/derived/judgements-core.csv`, 96 judgements per
+  judge, cluster bootstrap over 24 chain pairs, 10,000 resamples, seed 20261206). Post hoc and descriptive:
+  - Claude Opus 5.5: preferred T in 65.1%; design +0.32 (95% CI 0.14 to 0.51); overall +0.30 (0.16 to 0.44).
+  - GPT-6.2-Astra: preferred T in 57.3%; design +0.20 (0.00 to 0.41); overall +0.13 (−0.03 to 0.29).
+  - The study report's per-judge figures (60.7% and 50.0%) pool the A–T and P–PT contrasts.
+- Also computed for the companion: Opus 5.5's T/A list-price cost per ticket, geometric mean 0.96 over 24 ticket pairs.
+- Chain-level and pressure-level counts quoted there come straight from `tickets.csv`: chains ending with ≥ 1 visible violation
+  A 6/24, P/T/PT 0/24; high-pressure tickets (labels committed before the pre-registration freeze) A 5/40, T 0/40.
