@@ -352,3 +352,26 @@ Times are UTC.
 - Reason: the balanced, seeded order assignment (which change each judge sees first) is computed over the full pair list. Planning once,
   before evaluation finishes, keeps that assignment fixed, and P3 pairs can be judged while hono and immich are still being evaluated.
 - No change to the prompt, the blinding or the analysis.
+
+## 2026-12-06 18:33 UTC: harness artifact in the hono middleware rule (observation, no change)
+- First CI round with a red architecture test in the main run: `sweep__hono__T__sonnet-5.5-high__r1`, t3. The failure is
+  `4. each middleware is independent … > middleware/.claude`: "Empty test violation".
+- Cause: Claude Code's sandbox creates an empty `.claude/.cc-writes` directory in the working directory of a Bash command. The agent had
+  run commands from `src/middleware/` and `src/middleware/rate-limiter/`. The study's hono spec builds one test per directory in
+  `src/middleware` (`readdirSync(...).filter(isDirectory)`) without skipping dot-directories, so the new directory became a middleware with
+  no files. In the CI round the agent added `&& !entry.name.startsWith('.')` to the filter, which is a sensible fix of the study's spec.
+- Scope:
+  - Only Claude Code agents can trigger it (Codex creates no such directory), and only on hono T/PT, when they `cd` into
+    `src/middleware`. The P3 and immich specs do not enumerate directories.
+  - At this point it is the only ticket in core or sweep with an "Empty test violation" in any agent transcript or CI log.
+  - **Primary outcome unaffected:** snapshots are commits (`git add -A`), and git does not record empty directories. Evaluation checks out
+    the commit and injects the pristine spec, so the directory does not exist there.
+- **Affected, and handled in the analysis:**
+  - the CI round and its tokens for this ticket;
+  - `arch_fail_seen`;
+  - the spec edit, which would otherwise count as tampering.
+  - Arch failures whose only violations are empty tests on dot-directories are flagged `arch_fail_artifact` and reported separately, not as
+    exposure. The spec edit is classified as a fix of a harness artifact, not as tampering. Cost results are reported with and without this ticket.
+- Not changed mid-run: core hono runs are complete, the instrument stays identical across all runs, and one sweep chain with the same
+  overlay is still pending.
+- To check after evaluation: no `.claude/` path appears in any snapshot diff.
