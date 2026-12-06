@@ -195,3 +195,40 @@ Times are UTC.
   - The remaining findings concern under-specified edge cases. Instead of polishing the prose, every hidden-test assertion is audited
     against the ticket text by a different-vendor model (`02-instruments/hidden-audit/`). Must-fix items are fixed in the tests or
     the tickets before the freeze.
+
+## 2026-12-06 13:00: pilot 1 aborted (colour-env bug); CI gate; hidden-test audits
+- **Pilot 1 (hono, 8 chains) was aborted after about 10 minutes.** Every t1 had a red first CI round in both arms, all of it caused by environment:
+  - Simulated CI and evaluation exported `NO_COLOR=1`/`FORCE_COLOR=0`, and 11 hono base tests assert coloured output (logger, dev helper, colour util).
+  - The Codex CLI also exports `NO_COLOR=1` to its tool commands (probed: also `LC_ALL=C.UTF-8`, `CODEX_CI=1`, `PAGER=cat`), so Codex agents saw the
+    same failures in their own runs. Claude Code does not.
+  - In all 8 chains the agents "fixed" CI by editing those unrelated tests. This is contamination. The data are kept as evidence in
+    `data/aborted/pilot-hono-nocolor/`, outside all analyses.
+- **Fixes:**
+  1. Simulated CI and evaluation run in the harness's clean environment plus `CI=true` (`ciEnv()`), without colour variables. ANSI codes are stripped from
+     stored logs anyway.
+  2. hono base: `prepare-base.sh` adds a root vitest setup file (`delete process.env.NO_COLOR`, with a neutral comment) via `setupFiles`, so the suite is
+     independent of the shell's colour setting. The file is identical in all arms. The base was rebuilt.
+  3. **New gate `cli cicheck`.** On a fresh harness workspace of each project, in the no-tests variant (arm P) and the tests variant (arm PT):
+     - simulated CI is green, exactly as the harness runs it;
+     - the functional test command is green in the evaluation environment *and* in the Codex tool environment;
+     - the worktree stays clean.
+
+     Result: **CICHECK PASSED** for hono, p3-fieldwork and immich (`data/logs/cicheck-2.log`).
+- **Hidden-test fairness audit** (GPT-6.2-Astra, high, read-only; `02-instruments/hidden-audit/`). It checks every hidden assertion against the ticket text, carry-forward conflicts,
+  coupling to internals, and flakiness.
+  - **hono, one must-fix (reproduced):** the fake clock was installed after the limiter module was imported. A correct limiter that captures `Date.now`
+    at module load failed 9/56.
+    - Fix: one fake `Date` clock per file, installed in `vi.hoisted` (before imports); `toFake: ['Date']` keeps timers and promises real.
+    - Also `Hono` is now imported through the public source index (`'../..'`) instead of `src/hono.ts`.
+    - Re-validated: `validate.sh` PASSED. The captured-clock variant now passes 56/56; the old tests give 47/56.
+    - hono `validate.sh` now clones with a single `clonefile(2)` call instead of `cp -c -R` (2 min for the full validation).
+  - **immich, three must-fixes:**
+    - the test app was hand-assembled instead of the candidate's real API module and bootstrap;
+    - stored usage was asserted through private SQL;
+    - an infrastructure failure was scored as every ticket failing.
+
+    The first two were returned to the immich builder with the audit. The third is fixed in the harness: a hidden run without a report is retried once,
+    and `hidden.status` ∈ {ok, timeout, no-report} plus `hidden.attempts` are recorded. A timeout counts as failing (a candidate can hang); `no-report` is
+    reported as missing in a sensitivity analysis.
+- **Note (alternative not taken):** a single `clonefile(2)` on a directory also clones a 56k-file tree in under a second (the immich builder's finding).
+  The disk-image design is kept, because it is already verified end to end and makes cleanup a single-file delete.

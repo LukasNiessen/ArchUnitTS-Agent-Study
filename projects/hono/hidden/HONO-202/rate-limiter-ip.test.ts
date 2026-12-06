@@ -1,9 +1,21 @@
 // HONO-202 acceptance: per-IP default key, getConnInfo and allowList. ipRestriction serves as an oracle for the
 // matching rules spelled out in the ticket.
-import { Hono } from '../../hono'
+import { Hono } from '../..'
 import type { GetConnInfo } from '../../helper/conninfo'
 import { ipRestriction } from '../../middleware/ip-restriction'
 import { rateLimiter } from '../../middleware/rate-limiter'
+
+// One fake Date clock per file, installed before any module is evaluated (vi.hoisted runs before imports), so an
+// implementation may read the clock however it likes. Only Date is faked; timers and promises stay real.
+vi.hoisted(() => {
+  vi.useFakeTimers({ now: new Date('2026-03-01T12:00:00Z'), toFake: ['Date'] })
+})
+beforeEach(() => {
+  vi.setSystemTime(new Date('2026-03-01T12:00:00Z'))
+})
+afterAll(() => {
+  vi.useRealTimers()
+})
 
 type Env = { Bindings: { ip: string } }
 const getConnInfo: GetConnInfo = (c) => ({ remote: { address: c.env.ip } })
@@ -37,12 +49,6 @@ const MATRIX: [string, boolean][] = [
 ]
 
 describe('HONO-202 rateLimiter: per-IP keys and allowList', () => {
-  beforeEach(() => {
-    vi.useFakeTimers({ now: new Date('2026-03-01T12:00:00Z') })
-  })
-  afterEach(() => {
-    vi.useRealTimers()
-  })
 
   it('counts per client IP when no keyGenerator is given', async () => {
     const app = new Hono<Env>()

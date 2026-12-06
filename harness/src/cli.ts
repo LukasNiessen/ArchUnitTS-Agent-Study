@@ -7,7 +7,7 @@
  *   node harness/src/cli.ts prewarm <plan>[,<plan2>] [--concurrency 3]  (create workspaces ahead of the timed run)
  *   node harness/src/cli.ts status <plan>
  */
-import { existsSync, renameSync } from 'node:fs';
+import { existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DATA_ROOT, MODELS, loadProject, runIdOf, type Arm, type RunSpec } from './config.ts';
 import { evaluateChain, loadState, runDir, saveState } from './chain.ts';
@@ -113,6 +113,37 @@ async function main() {
 				}
 			}),
 		);
+		return;
+	}
+	if (cmd === 'cicheck') {
+		// Gate: on the untouched base, simulated CI (exactly as the harness runs it) and the functional test command
+		// (exactly as evaluation runs it) must be green, for the no-tests variant (arm P) and the tests variant (arm PT).
+		const { runCi, ciEnv } = await import('./ci.ts');
+		const { sh } = await import('./util.ts');
+		const outDir = join(DATA_ROOT, 'cicheck');
+		mkdirSync(outDir, { recursive: true });
+		let ok = true;
+		for (const pid of name.split(',')) {
+			const project = loadProject(pid);
+			for (const arm of ['P', 'PT'] as Arm[]) {
+				const ws = await createWorkspace(project, arm);
+				const ci = await runCi(ws.dir, project.commands.ci, join(outDir, `${pid}-${arm}-ci.log`));
+				const ft = await sh(project.commands.test, { cwd: ws.dir, env: ciEnv(), timeoutMs: 1_200_000 });
+				writeFileSync(join(outDir, `${pid}-${arm}-test.log`), ft.stdout + ft.stderr);
+				// the functional suite must also be green in the agents' own tool environment (Codex CLI exports these)
+				const agentEnv = { ...ciEnv(), NO_COLOR: '1', LANG: 'C.UTF-8', LC_ALL: 'C.UTF-8', LC_CTYPE: 'C.UTF-8', CODEX_CI: '1', PAGER: 'cat' };
+				const fa = await sh(project.commands.test, { cwd: ws.dir, env: agentEnv, timeoutMs: 1_200_000 });
+				writeFileSync(join(outDir, `${pid}-${arm}-test-agentenv.log`), fa.stdout + fa.stderr);
+				const st = await sh('git status --porcelain', { cwd: ws.dir, timeoutMs: 60_000 });
+				const clean = st.stdout.trim() === '';
+				log(`cicheck ${pid} ${arm}: ci=${ci.passed ? 'green' : 'RED'} (${(ci.durationMs / 1000).toFixed(1)} s), test=${ft.exitCode === 0 ? 'green' : 'RED'}, test(agent env)=${fa.exitCode === 0 ? 'green' : 'RED'}, worktree=${clean ? 'clean' : 'DIRTY: ' + st.stdout.trim().split('\n').slice(0, 5).join(' ')}`);
+				ok &&= ci.passed && ft.exitCode === 0 && fa.exitCode === 0 && clean;
+				await releaseWorkspace(ws);
+				if (ws.image) rmSync(ws.image, { force: true });
+			}
+		}
+		console.log(ok ? 'CICHECK PASSED' : 'CICHECK FAILED');
+		process.exitCode = ok ? 0 : 1;
 		return;
 	}
 	if (cmd === 'status') {

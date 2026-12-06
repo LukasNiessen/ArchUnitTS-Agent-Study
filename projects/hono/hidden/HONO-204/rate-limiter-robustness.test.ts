@@ -1,16 +1,22 @@
 // HONO-204 acceptance: whole seconds rounded up (minimum 1) and fail-open on store errors with onStoreError.
-import { Hono } from '../../hono'
+import { Hono } from '../..'
 import { rateLimiter } from '../../middleware/rate-limiter'
+
+// One fake Date clock per file, installed before any module is evaluated (vi.hoisted runs before imports), so an
+// implementation may read the clock however it likes. Only Date is faked; timers and promises stay real.
+vi.hoisted(() => {
+  vi.useFakeTimers({ now: new Date('2026-03-01T12:00:00Z'), toFake: ['Date'] })
+})
+beforeEach(() => {
+  vi.setSystemTime(new Date('2026-03-01T12:00:00Z'))
+})
+afterAll(() => {
+  vi.useRealTimers()
+})
 
 const START = new Date('2026-03-01T12:00:00Z')
 
 describe('HONO-204 reset seconds are rounded up', () => {
-  beforeEach(() => {
-    vi.useFakeTimers({ now: START })
-  })
-  afterEach(() => {
-    vi.useRealTimers()
-  })
 
   const app = () => {
     const a = new Hono()

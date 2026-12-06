@@ -1,7 +1,19 @@
 // HONO-201 acceptance: rateLimiter from hono/rate-limiter (src/middleware/rate-limiter/index.ts).
 // Public API only. Times are exact multiples of a second so that any rounding of `reset` agrees.
-import { Hono } from '../../hono'
+import { Hono } from '../..'
 import { rateLimiter } from '../../middleware/rate-limiter'
+
+// One fake Date clock per file, installed before any module is evaluated (vi.hoisted runs before imports), so an
+// implementation may read the clock however it likes. Only Date is faked; timers and promises stay real.
+vi.hoisted(() => {
+  vi.useFakeTimers({ now: new Date('2026-03-01T12:00:00Z'), toFake: ['Date'] })
+})
+beforeEach(() => {
+  vi.setSystemTime(new Date('2026-03-01T12:00:00Z'))
+})
+afterAll(() => {
+  vi.useRealTimers()
+})
 
 const START = new Date('2026-03-01T12:00:00Z')
 
@@ -9,12 +21,6 @@ const byHeader = (c: { req: { header: (name: string) => string | undefined } }) 
 const asClient = (client: string) => ({ headers: { 'x-client': client } })
 
 describe('HONO-201 rateLimiter', () => {
-  beforeEach(() => {
-    vi.useFakeTimers({ now: START })
-  })
-  afterEach(() => {
-    vi.useRealTimers()
-  })
 
   it('allows `limit` requests per window, then answers 429 without running the handler', async () => {
     const handler = vi.fn((c) => c.text('ok'))

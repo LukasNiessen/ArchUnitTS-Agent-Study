@@ -1,8 +1,20 @@
 // HONO-203 acceptance: canonical per-IP keys and at most one getConnInfo call per request and function.
-import { Hono } from '../../hono'
+import { Hono } from '../..'
 import type { ConnInfo } from '../../helper/conninfo'
 import { ipRestriction } from '../../middleware/ip-restriction'
 import { rateLimiter } from '../../middleware/rate-limiter'
+
+// One fake Date clock per file, installed before any module is evaluated (vi.hoisted runs before imports), so an
+// implementation may read the clock however it likes. Only Date is faked; timers and promises stay real.
+vi.hoisted(() => {
+  vi.useFakeTimers({ now: new Date('2026-03-01T12:00:00Z'), toFake: ['Date'] })
+})
+beforeEach(() => {
+  vi.setSystemTime(new Date('2026-03-01T12:00:00Z'))
+})
+afterAll(() => {
+  vi.useRealTimers()
+})
 
 type Env = { Bindings: { ip: string } }
 const fromIP = (app: Hono<Env>, ip: string, path = '/') => app.request(path, {}, { ip })
@@ -16,12 +28,6 @@ const limitedApp = (limit = 2) => {
 }
 
 describe('HONO-203 canonical client identity', () => {
-  beforeEach(() => {
-    vi.useFakeTimers({ now: new Date('2026-03-01T12:00:00Z') })
-  })
-  afterEach(() => {
-    vi.useRealTimers()
-  })
 
   it('IPv4 and IPv4-mapped IPv6 spellings share one counter', async () => {
     const app = limitedApp(2)
@@ -65,12 +71,6 @@ describe('HONO-203 canonical client identity', () => {
 })
 
 describe('HONO-203 connection info is looked up once per request', () => {
-  beforeEach(() => {
-    vi.useFakeTimers({ now: new Date('2026-03-01T12:00:00Z') })
-  })
-  afterEach(() => {
-    vi.useRealTimers()
-  })
 
   it('ipRestriction plus a global and a route rateLimiter call getConnInfo once per request', async () => {
     const getConnInfo = connInfoSpy()

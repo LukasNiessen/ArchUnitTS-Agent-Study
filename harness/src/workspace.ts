@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { cpSync, existsSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, readdirSync, readFileSync, renameSync, rmdirSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, relative } from 'node:path';
 import { WS_ROOT, armHasProse, armHasTests, type Arm, type ProjectConfig } from './config.ts';
@@ -116,6 +116,7 @@ export function ensureBaseImage(baseDir: string, dirName: string): Promise<strin
 			if (d.exitCode !== 0) throw new Error(`ditto failed: ${d.stderr}`);
 		} finally {
 			await detach(mnt);
+			try { rmdirSync(mnt); } catch {}
 		}
 		renameSync(`${tmp}.sparseimage`, image);
 		writeFileSync(stampFile, fp + '\n');

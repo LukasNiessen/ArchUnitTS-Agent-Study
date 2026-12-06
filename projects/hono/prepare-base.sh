@@ -43,6 +43,22 @@ pkg.scripts = ordered;
 fs.writeFileSync(p, JSON.stringify(pkg, null, 2) + "\n");
 ' "$HERE/base/plain/package.json"
 
+# Tests that assert coloured output (logger middleware, dev helper, colour util) must not depend on the environment
+# of the shell that runs them: one agent harness (Codex CLI) exports NO_COLOR=1 to its tool commands, which made 11 base
+# tests fail there (pilot 2026-12-06). A root setup file, inherited by all vitest projects, removes NO_COLOR.
+cat > "$HERE/base/plain/vitest.setup.ts" <<'EOS'
+// Some tests assert coloured output; keep them independent of the NO_COLOR setting of the shell that runs them.
+delete process.env.NO_COLOR
+EOS
+node -e '
+const fs = require("fs");
+const p = process.argv[1];
+const s = fs.readFileSync(p, "utf8");
+const t = s.replace("    globals: true,\n", "    globals: true,\n    setupFiles: [\"./vitest.setup.ts\"],\n");
+if (t === s) { console.error("vitest.config.ts: anchor not found"); process.exit(1); }
+fs.writeFileSync(p, t);
+' "$HERE/base/plain/vitest.config.ts"
+
 cd "$HERE/base/plain" && pnpm12 install --frozen-lockfile --prefer-offline --reporter=silent
 cp -c -R "$HERE/base/plain" "$HERE/base/arch"
 cd "$HERE/base/arch" && pnpm12 add -D -w archunit@2.5.5 --prefer-offline --reporter=silent

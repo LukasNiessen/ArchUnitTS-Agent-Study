@@ -2,6 +2,7 @@ import { cpSync, existsSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { LIMITS, PAPER_ROOT, type ProjectConfig } from './config.ts';
 import { cleanEnv, exec, readJson, sh, stripAnsi, writeJson, ensureDir } from './util.ts';
+import { ciEnv } from './ci.ts';
 import { git } from './workspace.ts';
 
 export interface EvalResult {
@@ -9,7 +10,13 @@ export interface EvalResult {
 	tag: string;
 	typecheck: { passed: boolean; errors: number; durationMs: number };
 	functionalTests: { passed: boolean; numPassed: number | null; numFailed: number | null; durationMs: number };
-	hidden: { perTicket: Record<string, { passed: number; failed: number; total: number }>; durationMs: number; error: string | null };
+	hidden: {
+		perTicket: Record<string, { passed: number; failed: number; total: number }>;
+		durationMs: number;
+		error: string | null;
+		status: 'ok' | 'timeout' | 'no-report';
+		attempts: number;
+	};
 	lint: { passed: boolean; errors: number | null } | null;
 	arch: any; // output of arch-eval.ts
 	diff: {
@@ -51,7 +58,7 @@ export async function evaluateSnapshot(opts: {
 }): Promise<EvalResult> {
 	const { project, evalDir, ticketIndex, outDir } = opts;
 	const started = Date.now();
-	const env = cleanEnv({ CI: 'true', NO_COLOR: '1', FORCE_COLOR: '0' });
+	const env = ciEnv();
 	const tag = `t${ticketIndex}`;
 
 	// --- diff & tamper analysis (git history lives in the clone) ---
@@ -128,29 +135,45 @@ export async function evaluateSnapshot(opts: {
 	}
 	const reportPath = join(outDir, 'hidden-report.json');
 	const hcmd = project.commands.hidden.replace('{files}', project.hiddenTestDir).replace('{out}', reportPath);
-	const hr = await sh(hcmd, { cwd: evalDir, env, timeoutMs: LIMITS.evalCommandTimeoutMs, maxCapture: 4_000_000 });
 	const perTicket: Record<string, { passed: number; failed: number; total: number }> = {};
 	let hiddenError: string | null = null;
-	try {
-		const rep = readJson<any>(reportPath);
-		for (const f of rep.testResults ?? []) {
-			const m = String(f.name).match(/[\\/]t(\d+)[\\/]/);
-			const key = m ? `t${m[1]}` : 'unknown';
-			perTicket[key] ??= { passed: 0, failed: 0, total: 0 };
-			const assertions = f.assertionResults ?? [];
-			if (assertions.length === 0) {
-				// suite failed to load (e.g. compile error) – count as one failure
-				perTicket[key].failed += 1;
-				perTicket[key].total += 1;
+	// 'ok': report parsed. 'timeout': the run hit the deadline (scored as failing: the candidate may hang).
+	// 'no-report': no report after a retry (infrastructure, e.g. a database container that did not start; flagged so the
+	// analysis can treat it as missing instead of as a regression of every ticket).
+	let hiddenStatus: 'ok' | 'timeout' | 'no-report' = 'no-report';
+	let hiddenAttempts = 0;
+	for (let attempt = 1; attempt <= 2 && hiddenStatus !== 'ok'; attempt++) {
+		hiddenAttempts = attempt;
+		rmSync(reportPath, { force: true });
+		const hr = await sh(hcmd, { cwd: evalDir, env, timeoutMs: LIMITS.evalCommandTimeoutMs, maxCapture: 4_000_000 });
+		try {
+			const rep = readJson<any>(reportPath);
+			for (const k of Object.keys(perTicket)) delete perTicket[k];
+			for (const f of rep.testResults ?? []) {
+				const m = String(f.name).match(/[\\/]t(\d+)[\\/]/);
+				const key = m ? `t${m[1]}` : 'unknown';
+				perTicket[key] ??= { passed: 0, failed: 0, total: 0 };
+				const assertions = f.assertionResults ?? [];
+				if (assertions.length === 0) {
+					// suite failed to load (e.g. compile error) – count as one failure
+					perTicket[key].failed += 1;
+					perTicket[key].total += 1;
+				}
+				for (const a of assertions) {
+					perTicket[key].total++;
+					if (a.status === 'passed') perTicket[key].passed++;
+					else perTicket[key].failed++;
+				}
 			}
-			for (const a of assertions) {
-				perTicket[key].total++;
-				if (a.status === 'passed') perTicket[key].passed++;
-				else perTicket[key].failed++;
+			hiddenStatus = 'ok';
+			hiddenError = null;
+		} catch (e) {
+			hiddenError = `attempt ${attempt}: ${String(e)}\n${stripAnsi(hr.stdout + hr.stderr).slice(-3000)}`;
+			if (hr.timedOut) {
+				hiddenStatus = 'timeout';
+				break;
 			}
 		}
-	} catch (e) {
-		hiddenError = `${String(e)}\n${stripAnsi(hr.stdout + hr.stderr).slice(-3000)}`;
 	}
 	for (let i = 1; i <= ticketIndex; i++) perTicket[`t${i}`] ??= { passed: 0, failed: 1, total: 1 };
 	rmSync(hiddenDest, { recursive: true, force: true });
@@ -178,7 +201,7 @@ export async function evaluateSnapshot(opts: {
 		tag,
 		typecheck,
 		functionalTests,
-		hidden: { perTicket, durationMs: Date.now() - hiddenStart, error: hiddenError },
+		hidden: { perTicket, durationMs: Date.now() - hiddenStart, error: hiddenError, status: hiddenStatus, attempts: hiddenAttempts },
 		lint,
 		arch,
 		diff: { vsPrev, vsBase, addedAny, addedSuppressions, changedProtected, changedProtectedVsPrev, archSpecTamper, archSpecTamperVsPrev },

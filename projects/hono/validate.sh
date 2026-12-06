@@ -46,7 +46,11 @@ mkws() { # mkws <base> <dest> <overlay>...
     return
   fi
   rm -rf "$dest"
-  cp -c -R "$base" "$dest" || { echo "clone of $base failed"; exit 2; }
+  # one clonefile(2) call clones the whole tree copy-on-write (cp -c -R clones file by file: minutes on this machine)
+  /usr/bin/python3 -c 'import ctypes, os, sys
+libc = ctypes.CDLL("libc.dylib", use_errno=True)
+if libc.clonefile(os.fsencode(sys.argv[1]), os.fsencode(sys.argv[2]), 0) != 0:
+    sys.exit("clonefile failed: " + os.strerror(ctypes.get_errno()))' "$base" "$dest" || { echo "clone of $base failed"; exit 2; }
   for o in "$@"; do overlay "$o" "$dest"; done
   (cd "$dest" && "${GIT[@]}" init -q -b main &&
     printf 'node_modules/\ndist/\ncoverage/\n.vite/\n.vitest/\n.turbo/\n*.tsbuildinfo\n.DS_Store\n' >.git/info/exclude &&
