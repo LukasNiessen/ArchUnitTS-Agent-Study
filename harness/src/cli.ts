@@ -1,0 +1,100 @@
+/**
+ * Harness CLI.
+ *   node harness/src/cli.ts plan <name> --stage core --projects a,b --arms A,P,T,PT --models m1,m2 --reps 2 [--seed 42] [--priority 1]
+ *   node harness/src/cli.ts run <plan>[,<plan2>] --claude 8 --codex 8 --eval 4 --hours 6
+ *   node harness/src/cli.ts eval <runId> <ticketIndex>          (re-evaluate one snapshot)
+ *   node harness/src/cli.ts status <plan>
+ */
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
+import { DATA_ROOT, EVAL_TMP_ROOT, MODELS, loadProject, runIdOf, type Arm, type RunSpec } from './config.ts';
+import { loadState, runDir } from './chain.ts';
+import { evaluateSnapshot } from './evaluate.ts';
+import { loadPlan, runSchedule } from './scheduler.ts';
+import { log, setLogFile, shuffle, writeJson, readJson } from './util.ts';
+import { cloneForEval } from './workspace.ts';
+
+function flag(args: string[], name: string, def?: string): string {
+	const i = args.indexOf(`--${name}`);
+	if (i >= 0 && args[i + 1] !== undefined) return args[i + 1];
+	if (def !== undefined) return def;
+	throw new Error(`missing --${name}`);
+}
+
+async function main() {
+	const [cmd, name, ...rest] = process.argv.slice(2);
+	if (cmd === 'plan') {
+		const stage = flag(rest, 'stage') as RunSpec['stage'];
+		const projects = flag(rest, 'projects').split(',');
+		const arms = flag(rest, 'arms').split(',') as Arm[];
+		const models = flag(rest, 'models').split(',');
+		const reps = Number(flag(rest, 'reps', '1'));
+		const seed = Number(flag(rest, 'seed', '20261206'));
+		const priority = Number(flag(rest, 'priority', '1'));
+		for (const m of models) if (!MODELS[m]) throw new Error(`unknown model ${m}`);
+		for (const p of projects) loadProject(p);
+		// Blocked randomisation: each (project, model, rep) block holds all arms, in random order, so arms of a block
+		// run at about the same time; blocks themselves are shuffled.
+		const blocks: RunSpec[][] = [];
+		let b = 0;
+		for (const project of projects)
+			for (const model of models)
+				for (let rep = 1; rep <= reps; rep++) {
+					const block = shuffle(arms, seed + b++).map((arm) => {
+						const s = { stage, project, arm, model, rep };
+						return { ...s, runId: runIdOf(s), priority: 0 };
+					});
+					blocks.push(block);
+				}
+		// keep rep 1 of every cell ahead of rep 2 (so a deadline cut removes whole reps, not whole cells)
+		const ordered = shuffle(blocks, seed).sort((x, y) => x[0].rep - y[0].rep);
+		const runs: RunSpec[] = ordered.flat().map((r, i) => ({ ...r, priority: priority * 100_000 + i }));
+		const out = join(DATA_ROOT, 'plans', `${name}.json`);
+		writeJson(out, { name, createdAt: new Date().toISOString(), seed, stage, projects, arms, models, reps, runs });
+		console.log(`wrote ${runs.length} runs to ${out}`);
+		return;
+	}
+	if (cmd === 'run') {
+		setLogFile(join(DATA_ROOT, 'logs', `run-${new Date().toISOString().replace(/[:.]/g, '-')}.log`));
+		const runs = name.split(',').flatMap((p) => loadPlan(p));
+		const hours = Number(flag(rest, 'hours', '6'));
+		await runSchedule(runs, {
+			slots: { claude: Number(flag(rest, 'claude', '8')), codex: Number(flag(rest, 'codex', '8')) },
+			evalSlots: Number(flag(rest, 'eval', '4')),
+			softDeadline: Date.now() + hours * 3600_000,
+		});
+		return;
+	}
+	if (cmd === 'eval') {
+		const runId = name;
+		const k = Number(rest[0]);
+		const plan = readJson<any>(join(runDir(runId), 'state.json'));
+		const project = loadProject(plan.spec.project);
+		const ws = plan.workspace.dir;
+		const evalDir = join(EVAL_TMP_ROOT, `${runId}-t${k}-re`, project.dirName);
+		await cloneForEval(ws, evalDir, `t${k}`);
+		const r = await evaluateSnapshot({ project, evalDir, ticketIndex: k, outDir: join(runDir(runId), `t${k}`, 'eval') });
+		console.log(JSON.stringify({ hidden: r.hidden.perTicket, arch: r.arch?.archunit?.violations?.length }, null, 2));
+		return;
+	}
+	if (cmd === 'status') {
+		const runs = name.split(',').flatMap((p) => loadPlan(p));
+		const counts: Record<string, number> = {};
+		let ticketsDone = 0;
+		for (const r of runs) {
+			const s = loadState(r);
+			counts[s.status] = (counts[s.status] ?? 0) + 1;
+			ticketsDone += s.tickets.filter((t) => t.status === 'done').length;
+		}
+		console.log(JSON.stringify({ runs: runs.length, counts, ticketsDone }, null, 2));
+		if (existsSync(join(DATA_ROOT, 'scheduler-status.json'))) console.log(JSON.stringify(readJson(join(DATA_ROOT, 'scheduler-status.json')), null, 2));
+		return;
+	}
+	console.error('unknown command');
+	process.exit(2);
+}
+
+main().catch((e) => {
+	log(`FATAL ${String(e?.stack ?? e)}`);
+	process.exit(1);
+});

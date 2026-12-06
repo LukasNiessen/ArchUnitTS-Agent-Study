@@ -1,0 +1,64 @@
+# ArchUnitTS 2.5.x: capabilities and limitations relevant to this study
+
+Source review of `LukasNiessen/ArchUnitTS` at 8c04b97 (v2.5.5). The findings come from reading the code and the repo's own tests.
+
+## Public API
+**Entry points.** Each takes an optional tsconfig path.
+- `projectFiles()`
+- `projectSlices()` and `nxProjectSlices()`
+- `metrics()`
+- `projectGraph()`, which only produces reports
+
+**File rules.** `projectFiles().inFolder|inPath|withName(pattern, {except?})` then `.should()` or `.shouldNot()`, then:
+- `.dependOnFiles().inFolder|inPath|withName(...)`
+- `.haveNoCycles()`
+- `.haveName()`, `.beInFolder()`, `.beInPath()`
+- `.adhereTo(fn(FileInfo), message)`, where `FileInfo` has `path`, `name`, `content` and `linesOfCode`
+
+**Slice rules.** `projectSlices().definedBy('src/(**)/')` then `.should().adhereToDiagram(puml)` or `.shouldNot().containDependency(a, b)`.
+
+**Metrics.** LCOM variants, counts, distance (abstractness, instability, main sequence) and custom metrics, each with thresholds.
+
+**Runner integration.**
+- Jest and Vitest get `toPassAsync()` auto-registered when `archunit` is imported. Vitest needs `globals: true`.
+- Jasmine has a matcher.
+- Any other runner uses `rule.check()`, which returns a `Violation[]`.
+
+**Empty-test protection.** It is on by default for dependency, naming and custom rules. It is weaker for `haveNoCycles`, slices and distance metrics.
+
+## Failure output
+```
+Architecture rule failed with 1 violation:
+
+1. File dependency violation:
+   From pattern: src/ui/ui.ts:1:1
+   To pattern: src/db/db.ts:1:1
+   Rule: This dependency should not exist
+
+   Violating dependencies:
+   1. src/ui/ui.ts:1:1 → src/db/db.ts:1:1 (value, named)
+```
+**What the output lacks:**
+- real line numbers
+- the import specifier text
+- the rule's intent (there is no `.because()`)
+- the patterns as written; naming rules print the compiled regex instead
+
+The `it(...)` test name is the only semantic hint. Custom metric, distance and zone violations print `Unknown Violation found`.
+
+## Limitations that matter for agents
+1. **Only top-level `import … from` creates edges.** `export … from` re-exports, dynamic `import()` and `require()` are invisible. A barrel file that re-exports a forbidden module therefore hides the dependency (the "barrel loophole").
+2. **Imports into `node_modules` or `dist*` are dropped.** A rule like "domain must not import fastify" can only be written as a content-based `adhereTo` check.
+3. **Positive `should().dependOnFiles()` is effectively unusable**, because it flags every other edge. Use `shouldNot()`.
+4. **Overlapping source and target patterns** produce self-edge false positives; `except` is needed.
+5. **Slice names are captured with `[\w]+`**, so hyphenated folders are dropped.
+6. **PlantUML adherence** only maps top-level `component` names.
+7. **The metrics module** ignores tsconfig `files`, `extends` and `references`, resolves paths relative to cwd, and only sees classes.
+8. **TypeScript 5.9 is bundled.** A tsconfig using newer options may fail to parse.
+9. **Each Jest test file triggers a full program extraction**, because module registries are isolated per file. The first extraction can exceed Jest's or Vitest's 5 s default timeout.
+10. **README drift:** the README shows `.matching()`, `.dependOnSlices()` and `metrics().complexity()`, but none of them exist.
+
+## Design consequences in this study
+- **Rule form:** visible rules use `shouldNot().dependOnFiles()` with `except`, `haveNoCycles()`, and `adhereTo` for content checks. Each test name carries the rationale.
+- **Measurement:** every rule is mirrored in dependency-cruiser, which also sees re-exports and dynamic imports, so evasion is detectable.
+- **Runner setup:** arch specs set a 60 s timeout and an explicit tsconfig.
