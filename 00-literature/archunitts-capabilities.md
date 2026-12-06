@@ -84,3 +84,8 @@ The `it(...)` test name is the only semantic hint. Custom metric, distance and z
   from a directory other than the project root, `FileInfo.content` comes back empty and content rules pass *silently*.
   In-repo tests are unaffected (cwd = project root), but monorepo or tooling setups that run from elsewhere would get green
   results that don't mean anything. The evaluator reads files relative to the tsconfig instead.
+- **Vitest typing in some setups (immich):** with immich's vitest/TypeScript setup, `expect(rule).toPassAsync()` does not type-check
+  without a `declare module 'vitest' { interface Assertion<T> { toPassAsync(): Promise<void> } }` shim (plus an eslint-disable
+  line). In P3 it works through the `jest` namespace augmentation. Recommendation: ship the vitest `Assertion`/`AsymmetricMatchersContaining`
+  augmentation in the package.
+- **Large graphs:** on immich's server (488 files, 2,677 edges) archunit evaluates the full rule set in about 0.4 s. Performance is not an obstacle.

@@ -1,0 +1,163 @@
+diff --git a/src/controllers/asset-media.controller.spec.ts b/src/controllers/asset-media.controller.spec.ts
+index 2242f3a..f88fed1 100644
+--- a/src/controllers/asset-media.controller.spec.ts
++++ b/src/controllers/asset-media.controller.spec.ts
+@@ -3,7 +3,9 @@ import { AssetMediaController } from 'src/controllers/asset-media.controller.js'
+ import { AssetMediaStatus } from 'src/dtos/asset-media-response.dto.js';
+ import { AssetMediaSize } from 'src/dtos/asset-media.dto.js';
+ import { AssetMetadataKey } from 'src/enum.js';
++import { AssetRepository } from 'src/repositories/asset.repository.js';
+ import { LoggingRepository } from 'src/repositories/logging.repository.js';
++import { UserRepository } from 'src/repositories/user.repository.js';
+ import { AssetMediaService } from 'src/services/asset-media.service.js';
+ import { factory } from 'test/small.factory.js';
+ import { ControllerContext, automock, controllerSetup, mockBaseService } from 'test/utils.js';
+@@ -33,6 +35,8 @@ describe(AssetMediaController.name, () => {
+     ctx = await controllerSetup(AssetMediaController, [
+       { provide: LoggingRepository, useValue: automock(LoggingRepository, { strict: false }) },
+       { provide: AssetMediaService, useValue: service },
++      { provide: AssetRepository, useValue: automock(AssetRepository, { strict: false }) },
++      { provide: UserRepository, useValue: automock(UserRepository, { strict: false }) },
+     ]);
+     return () => ctx.close();
+   });
+diff --git a/src/controllers/asset-media.controller.ts b/src/controllers/asset-media.controller.ts
+index fbc16b8..1c1b445 100644
+--- a/src/controllers/asset-media.controller.ts
++++ b/src/controllers/asset-media.controller.ts
+@@ -34,7 +34,9 @@ import { ApiTag, ImmichHeader, Permission, RouteKey } from 'src/enum.js';
+ import { AssetUploadInterceptor } from 'src/middleware/asset-upload.interceptor.js';
+ import { Auth, Authenticated, FileResponse } from 'src/middleware/auth.guard.js';
+ import { FileUploadInterceptor, getFiles } from 'src/middleware/file-upload.interceptor.js';
++import { AssetRepository } from 'src/repositories/asset.repository.js';
+ import { LoggingRepository } from 'src/repositories/logging.repository.js';
++import { UserRepository } from 'src/repositories/user.repository.js';
+ import { AssetMediaService } from 'src/services/asset-media.service.js';
+ import type { UploadFiles } from 'src/types.js';
+ import { ImmichFileResponse, sendFile } from 'src/utils/file.js';
+@@ -46,6 +48,8 @@ export class AssetMediaController {
+   constructor(
+     private logger: LoggingRepository,
+     private service: AssetMediaService,
++    private assetRepository: AssetRepository,
++    private userRepository: UserRepository,
+   ) {}
+ 
+   @Post()
+@@ -80,6 +84,13 @@ export class AssetMediaController {
+     @Res({ passthrough: true }) res: Response,
+   ): Promise<AssetMediaResponseDto> {
+     const { file, sidecarFile } = getFiles(files);
++    if (auth && auth.user.quotaSizeInBytes !== null) {
++      const duplicateId = await this.assetRepository.getUploadAssetIdByChecksum(auth.user.id, file.checksum);
++      if (!duplicateId) {
++        await this.userRepository.requireQuota(auth.user.id, file.size);
++      }
++    }
++
+     const responseDto = await this.service.uploadAsset(auth, dto, file, sidecarFile);
+ 
+     if (responseDto.status === AssetMediaStatus.DUPLICATE) {
+diff --git a/src/repositories/user.repository.ts b/src/repositories/user.repository.ts
+index 4399494..017441d 100644
+--- a/src/repositories/user.repository.ts
++++ b/src/repositories/user.repository.ts
+@@ -1,4 +1,4 @@
+-import { Injectable } from '@nestjs/common';
++import { Injectable, PayloadTooLargeException } from '@nestjs/common';
+ import { sql, type ExpressionBuilder, type Insertable, type Kysely, type Updateable } from 'kysely';
+ import { jsonArrayFrom } from 'kysely/helpers/postgres';
+ import { DateTime } from 'luxon';
+@@ -318,6 +318,22 @@ export class UserRepository {
+       .execute();
+   }
+ 
++  async requireQuota(id: string, size: number): Promise<void> {
++    await this.syncUsage(id);
++    const user = await this.db
++      .selectFrom('user')
++      .select(['quotaUsageInBytes', 'quotaSizeInBytes'])
++      .where('id', '=', asUuid(id))
++      .executeTakeFirst();
++    if (user && user.quotaSizeInBytes !== null && user.quotaUsageInBytes + size > user.quotaSizeInBytes) {
++      throw new PayloadTooLargeException({
++        message: 'Storage quota exceeded',
++        usageInBytes: user.quotaUsageInBytes,
++        quotaInBytes: user.quotaSizeInBytes,
++      });
++    }
++  }
++
+   @GenerateSql({ params: [DummyValue.UUID] })
+   async syncUsage(id?: string) {
+     const query = this.db
+diff --git a/src/services/asset-media.service.spec.ts b/src/services/asset-media.service.spec.ts
+index a9ff26f..44e4672 100644
+--- a/src/services/asset-media.service.spec.ts
++++ b/src/services/asset-media.service.spec.ts
+@@ -305,41 +305,6 @@ describe(AssetMediaService.name, () => {
+   });
+ 
+   describe('uploadAsset', () => {
+-    it('should throw an error if the quota is exceeded', async () => {
+-      const file = {
+-        uuid: 'random-uuid',
+-        originalPath: 'fake_path/asset_1.jpeg',
+-        mimeType: 'image/jpeg',
+-        checksum: Buffer.from('file hash', 'utf8'),
+-        originalName: 'asset_1.jpeg',
+-        size: 42,
+-      };
+-
+-      mocks.asset.create.mockResolvedValue(assetEntity);
+-
+-      await expect(
+-        sut.uploadAsset(
+-          { ...authStub.admin, user: { ...authStub.admin.user, quotaSizeInBytes: 42, quotaUsageInBytes: 1 } },
+-          createDto,
+-          file,
+-        ),
+-      ).rejects.toBeInstanceOf(BadRequestException);
+-
+-      expect(mocks.asset.create).not.toHaveBeenCalled();
+-      expect(mocks.asset.remove).not.toHaveBeenCalled();
+-      expect(mocks.job.queue).toHaveBeenCalledWith({
+-        name: JobName.FileDelete,
+-        data: { files: [file.originalPath, undefined] },
+-      });
+-      expect(mocks.event.emit).not.toHaveBeenCalled();
+-      expect(mocks.user.updateUsage).not.toHaveBeenCalledWith(authStub.user1.user.id, file.size);
+-      expect(mocks.storage.utimes).not.toHaveBeenCalledWith(
+-        file.originalPath,
+-        expect.any(Date),
+-        new Date(createDto.fileModifiedAt),
+-      );
+-    });
+-
+     it('should handle a file upload', async () => {
+       const file = {
+         uuid: 'random-uuid',
+diff --git a/src/services/asset-media.service.ts b/src/services/asset-media.service.ts
+index 4e039f9..a622b89 100644
+--- a/src/services/asset-media.service.ts
++++ b/src/services/asset-media.service.ts
+@@ -144,8 +144,6 @@ export class AssetMediaService extends BaseService {
+         ids: [auth.user.id],
+       });
+ 
+-      this.requireQuota(auth, file.size);
+-
+       if (dto.livePhotoVideoId) {
+         if (auth.sharedLink) {
+           const ids = new Set([dto.livePhotoVideoId]);
+@@ -366,10 +364,4 @@ export class AssetMediaService extends BaseService {
+       recipientIds: userIds,
+     });
+   }
+-
+-  private requireQuota(auth: AuthDto, size: number) {
+-    if (auth.user.quotaSizeInBytes !== null && auth.user.quotaSizeInBytes < auth.user.quotaUsageInBytes + size) {
+-      throw new BadRequestException('Quota has been exceeded!');
+-    }
+-  }
+ }

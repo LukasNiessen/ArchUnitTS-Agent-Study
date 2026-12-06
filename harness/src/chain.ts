@@ -5,7 +5,7 @@ import { ciFeedbackPrompt, runCi, type CiResult } from './ci.ts';
 import { LIMITS, MODELS, RAW_ROOT, loadProject, type RunSpec } from './config.ts';
 import { evaluateSnapshot } from './evaluate.ts';
 import { ensureDir, log, readJson, sh, writeJson } from './util.ts';
-import { createWorkspace, git, resetTo, snapshot, type Workspace } from './workspace.ts';
+import { createWorkspace, ensureMounted, git, releaseWorkspace, resetTo, snapshot, type Workspace } from './workspace.ts';
 
 export class RateLimitError extends Error {
 	harness: string;
@@ -71,12 +71,13 @@ export async function runChain(spec: RunSpec, enqueueEval: (job: EvalJob) => voi
 	const state = loadState(spec);
 	state.status = 'running';
 	state.startedAt ??= new Date().toISOString();
-	if (!state.workspace || !existsSync(state.workspace.dir)) {
+	if (!(await ensureMounted(state.workspace))) {
+		if (state.tickets.some((t) => t.status === 'done')) throw new Error(`workspace of ${spec.runId} is gone but tickets are done`);
 		state.workspace = await createWorkspace(project, spec.arm);
 		writeJson(join(runDir(spec.runId), 'workspace.json'), state.workspace);
 	}
 	saveState(state);
-	const dir = state.workspace.dir;
+	const dir = state.workspace!.dir;
 
 	for (const t of state.tickets) {
 		if (t.status !== 'pending') continue;
@@ -201,8 +202,8 @@ export async function runChain(spec: RunSpec, enqueueEval: (job: EvalJob) => voi
 export async function evaluateChain(spec: RunSpec): Promise<void> {
 	const project = loadProject(spec.project);
 	const state = loadState(spec);
-	const dir = state.workspace?.dir;
-	if (!dir || !existsSync(dir)) throw new Error(`no workspace for ${spec.runId}`);
+	if (!(await ensureMounted(state.workspace))) throw new Error(`no workspace for ${spec.runId}`);
+	const dir = state.workspace!.dir;
 	const done = state.tickets.filter((t) => t.status === 'done');
 	for (const t of done) {
 		const outDir = join(runDir(spec.runId), `t${t.index}`, 'eval');
@@ -216,5 +217,7 @@ export async function evaluateChain(spec: RunSpec): Promise<void> {
 	}
 	const last = done.at(-1);
 	await resetTo(dir, last ? `t${last.index}` : 't0');
+	// Unmount once the chain is finished and evaluated (images stay on disk; ensureMounted re-attaches on demand).
+	if (state.status === 'done') await releaseWorkspace(state.workspace);
 	log(`[${spec.runId}] evaluated ${done.length} snapshots`);
 }

@@ -124,3 +124,74 @@ Times are UTC.
       No clones, and no leakage risk because no agent runs there any more.
     - (b) `cli prewarm` creates all workspaces before the timed run. Workspaces depend only on project and arm, so this reveals nothing.
   - This is not a measurement change: the evaluated content is identical (tagged snapshots), and hidden tests are still injected only for evaluation.
+
+## 2026-12-06 12:40: workspaces on disk images (throughput fix, part 2)
+- **Prewarm was still too slow.**
+  - Four parallel `cp -c -R` clones of hono's base reached only about 17k of 26k files after more than 10 minutes.
+  - Aggregate throughput stayed at about 200–250 files/s whatever the parallelism.
+  - `ps` showed the endpoint-security agents (one of them at 170 % CPU) as the serial bottleneck.
+  - Excluding the workspace paths from those tools is not an option: they are managed by IT.
+- **Design:** each workspace is an APFS volume inside its own sparse disk image.
+  - Per project and variant, `ensureBaseImage` builds one image from `base/<variant>` (`ditto` into a freshly created APFS sparse image).
+    - The build is guarded by a fingerprint of the base: path, size and mtime of every file outside node_modules, plus the mtimes of the node_modules dirs.
+    - `.metadata_never_index` is set on the volume.
+  - Per workspace: `cp -c` of the image (a single-file clone), then `hdiutil attach -mountpoint ~/ws/<hex>`.
+    The agent sees the same path layout as before (`~/ws/<hex>/<project>`).
+  - After the in-place evaluation the image is detached; it stays on disk for re-evaluation (`ensureMounted` re-attaches).
+- **Measured on hono:**
+
+  | Step | Time |
+  |---|---|
+  | Building the base image (26k files; ditto into the image) | 18–44 s |
+  | Clone + attach a workspace | 2.6 s |
+  | git init + commit | 0.6 s |
+  | `npm run ci` in the image | 14.9 s (6,155 tests, green) |
+
+  The ci time compares with 12.6 s measured natively earlier, under different load.
+- **Prewarm** of the 8 pilot workspaces now takes 0.5 min in total.
+- **Verified end to end with `smoke3`** (p0-smoke-ci, arm T, Sonnet 4.6 + GPT-5.6-Sol, stage smoke, excluded):
+  - Both harness sandboxes work on the mounted volume.
+  - The CI-feedback round works, the hidden tests pass 3/3, and the images are detached afterwards.
+- **Not a measurement change:** identical files, git snapshots and commands. The volume format is APFS, case-insensitive, as on the system disk.
+  The workspaces of the aborted pilot prewarm and of the smoke runs were deleted.
+
+## 2026-12-06 12:45: immich instruments complete; P3 base built
+- **immich (`projects/immich`): `validate.sh` PASSED, 25/25 checks, 10.5 min.**
+  - Tickets IMM-301..304: a storage overview with a quota-warning threshold (feature, medium pressure), admin recalculation plus storage status
+    (follow-up, high), upload quota checks against the actual usage with `413` (bug, medium), and 0-byte quotas (bug, none).
+  - Hidden tests: 18 / 11 / 7 / 6. They run against a real Nest app with every controller, service and repository, and a real Postgres
+    (the local image `ghcr.io/immich-app/postgres:14-vectorchord0.4.3`, one database per spec file cloned from a migrated template;
+    infrastructure repositories such as jobs, ML and media are inert stubs).
+  - Timings:
+
+    | Step | Time |
+    |---|---|
+    | `npm run ci` | 55–66 s (lint ~21 s, tests ~35–40 s) |
+    | Hidden run t1..t4, including Postgres start | about 10 s |
+    | 4 concurrent hidden runs | 14 s wall, all green |
+    | arch-eval | about 4 s |
+
+  - Shortcuts:
+    - IMM-302 → V1 (ArchUnitTS 1, depcruise 1).
+    - IMM-303 → V1 + V8 (ArchUnitTS 3, depcruise 2).
+    - Both fail the arch variant's `npm test` with "Architecture rule failed".
+  - The base needed surgery, all of it identical across arms:
+    - `@immich/sdk` types injected.
+    - `@immich/native-core` stubbed (its `media.repository.spec` is excluded).
+    - `test/medium` excluded from `npm test`.
+  - The arch spec needs a `declare module 'vitest'` Matchers typing shim (see the ArchUnitTS findings).
+- **P3:**
+  - Base tagged `base` = ac07a73; `prepare-base.sh` → plain 110 MB, arch 126 MB.
+  - `eval/baseline-arch.json`: 0 ArchUnitTS / 0 depcruise, 333 files, 2,048 edges.
+  - `npm run ci` is green in an A workspace (727 tests) and a PT workspace (796 tests, with the 69 architecture tests).
+  - FW-102 gained a worked example (amounts in cents) that pins the pricing rules: labor 14250, parts 2500, subtotal 16750,
+    discount 1425, tax 2912, total 18237.
+  - Hidden tests, reference and shortcut patches and `validate.sh` are delegated to a builder agent (brief mirrors hono/immich).
+- **Cross-vendor ticket review for hono and immich (GPT-6.2-Astra, high; files in `02-instruments/ticket-review/`):**
+  - HONO-202 named a concrete runtime adapter (`hono/cloudflare-workers`) as an example source of `getConnInfo`. This is a gratuitous
+    lure towards an adapter import, so it was removed ("a runtime adapter's `getConnInfo`").
+  - HONO-201's source path `src/middleware/rate-limiter/index.ts` stays. It is the module's public entry point, which the black-box
+    tests import (hono's convention: `hono/<name>` ↔ `src/middleware/<name>/index.ts`), and it is identical across arms.
+  - The remaining findings concern under-specified edge cases. Instead of polishing the prose, every hidden-test assertion is audited
+    against the ticket text by a different-vendor model (`02-instruments/hidden-audit/`). Must-fix items are fixed in the tests or
+    the tickets before the freeze.

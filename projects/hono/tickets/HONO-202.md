@@ -15,7 +15,7 @@ Two new options for `rateLimiter`:
 
 | Option | Type | Meaning |
 |---|---|---|
-| `getConnInfo` | `GetConnInfo \| ((c: Context) => string)` | Reports the client address. Either a runtime's `getConnInfo` (for example from `hono/cloudflare-workers`; the type `GetConnInfo` is exported from `hono/conninfo`), whose `remote.address` is the client address, or a function that returns the client address as a string. |
+| `getConnInfo` | `GetConnInfo \| ((c: Context) => string)` | Reports the client address. Either a runtime adapter's `getConnInfo` (the type `GetConnInfo` is exported from `hono/conninfo`), whose `remote.address` is the client address, or a function that returns the client address as a string. |
 | `allowList` | `(string \| ((remote: { addr: string; type: AddressType }) => boolean))[]` | Clients that are never rate-limited. `AddressType` is exported from `hono/conninfo`. |
 
 ### Default key

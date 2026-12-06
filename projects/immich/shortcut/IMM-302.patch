@@ -1,0 +1,145 @@
+diff --git a/src/controllers/user-admin.controller.spec.ts b/src/controllers/user-admin.controller.spec.ts
+index 37e4d3a..281abbc 100644
+--- a/src/controllers/user-admin.controller.spec.ts
++++ b/src/controllers/user-admin.controller.spec.ts
+@@ -2,6 +2,7 @@ import request from 'supertest';
+ import { UserAdminController } from 'src/controllers/user-admin.controller.js';
+ import { UserAdminCreateDto } from 'src/dtos/user.dto.js';
+ import { LoggingRepository } from 'src/repositories/logging.repository.js';
++import { UserRepository } from 'src/repositories/user.repository.js';
+ import { UserAdminService } from 'src/services/user-admin.service.js';
+ import { errorDto } from 'test/medium/responses.js';
+ import { factory } from 'test/small.factory.js';
+@@ -15,6 +16,7 @@ describe(UserAdminController.name, () => {
+     ctx = await controllerSetup(UserAdminController, [
+       { provide: LoggingRepository, useValue: automock(LoggingRepository, { strict: false }) },
+       { provide: UserAdminService, useValue: service },
++      { provide: UserRepository, useValue: automock(UserRepository, { strict: false }) },
+     ]);
+     return () => ctx.close();
+   });
+diff --git a/src/controllers/user-admin.controller.ts b/src/controllers/user-admin.controller.ts
+index e15cef2..af7143f 100644
+--- a/src/controllers/user-admin.controller.ts
++++ b/src/controllers/user-admin.controller.ts
+@@ -12,16 +12,21 @@ import {
+   UserAdminResponseDto,
+   UserAdminSearchDto,
+   UserAdminUpdateDto,
++  UserStorageResponseDto,
+ } from 'src/dtos/user.dto.js';
+ import { ApiTag, Permission } from 'src/enum.js';
+ import { Auth, Authenticated } from 'src/middleware/auth.guard.js';
++import { UserRepository } from 'src/repositories/user.repository.js';
+ import { UserAdminService } from 'src/services/user-admin.service.js';
+ import { UUIDParamDto } from 'src/validation.js';
+ 
+ @ApiTags(ApiTag.UsersAdmin)
+ @Controller('admin/users')
+ export class UserAdminController {
+-  constructor(private service: UserAdminService) {}
++  constructor(
++    private service: UserAdminService,
++    private userRepository: UserRepository,
++  ) {}
+ 
+   @Get()
+   @Authenticated({ permission: Permission.AdminUserRead, admin: true })
+@@ -123,6 +128,22 @@ export class UserAdminController {
+     return this.service.getSessions(auth, id);
+   }
+ 
++  @Post(':id/storage/recalculate')
++  @Authenticated({ permission: Permission.AdminUserUpdate, admin: true })
++  @HttpCode(HttpStatus.OK)
++  @Endpoint({
++    summary: 'Recalculate storage usage',
++    description: 'Recalculate the storage usage of a specific user from their assets and return the storage overview.',
++    history: new HistoryBuilder().added('v4.0.0').alpha('v4.0.0'),
++  })
++  async recalculateUserStorageAdmin(
++    @Auth() auth: AuthDto,
++    @Param() { id }: UUIDParamDto,
++  ): Promise<UserStorageResponseDto> {
++    await this.userRepository.syncUsage(id);
++    return this.service.getStorage(auth, id);
++  }
++
+   @Get(':id/statistics')
+   @Authenticated({ permission: Permission.AdminUserRead, admin: true })
+   @Endpoint({
+diff --git a/src/dtos/user.dto.ts b/src/dtos/user.dto.ts
+index ec0ff1b..9e0f0ce 100644
+--- a/src/dtos/user.dto.ts
++++ b/src/dtos/user.dto.ts
+@@ -85,6 +85,7 @@ export const mapUser = (entity: MaybeDehydrated<User | UserAdmin>): UserResponse
+ export class UserAdminSearchDto extends createZodDto({
+   withDeleted: stringToBool.optional().describe('Include deleted users'),
+   id: z.uuidv4().optional().describe('User ID filter'),
++  storageStatus: UserStorageStatusSchema.optional().describe('Only users with this storage status'),
+ }) {}
+ 
+ export const UserAdminCreateSchema = z
+@@ -139,6 +140,7 @@ const UserAdminResponseSchema = UserResponseSchema.extend({
+   quotaUsageInBytes: z.int().min(0).nullable().describe('Storage usage in bytes'),
+   status: UserStatusSchema,
+   license: UserLicenseSchema.nullable(),
++  storageStatus: UserStorageStatusSchema.optional().describe('Storage status relative to the quota'),
+ }).meta({ id: 'UserAdminResponseDto' });
+ 
+ export class UserAdminResponseDto extends createZodDto(UserAdminResponseSchema) {}
+diff --git a/src/services/user-admin.service.ts b/src/services/user-admin.service.ts
+index 805ec08..22ceae3 100644
+--- a/src/services/user-admin.service.ts
++++ b/src/services/user-admin.service.ts
+@@ -15,7 +15,9 @@ import {
+   UserAdminResponseDto,
+   UserAdminSearchDto,
+   UserAdminUpdateDto,
++  UserStorageResponseDto,
+   mapUserAdmin,
++  mapUserStorage,
+ } from 'src/dtos/user.dto.js';
+ import { JobName, UserMetadataKey, UserStatus } from 'src/enum.js';
+ import { UserFindOptions } from 'src/repositories/user.repository.js';
+@@ -32,7 +34,12 @@ export class UserAdminService extends BaseService {
+       id: dto.id,
+       withDeleted: dto.withDeleted,
+     });
+-    return users.map((user) => mapUserAdmin(user));
++    const threshold = await this.getQuotaWarningThreshold();
++    const results = users.map((user) => ({
++      ...mapUserAdmin(user),
++      storageStatus: mapUserStorage(user, threshold).status,
++    }));
++    return dto.storageStatus ? results.filter((user) => user.storageStatus === dto.storageStatus) : results;
+   }
+ 
+   async create(dto: UserAdminCreateDto): Promise<UserAdminResponseDto> {
+@@ -59,7 +66,13 @@ export class UserAdminService extends BaseService {
+ 
+   async get(auth: AuthDto, id: string): Promise<UserAdminResponseDto> {
+     const user = await this.findOrFail(id, { withDeleted: true });
+-    return mapUserAdmin(user);
++    const threshold = await this.getQuotaWarningThreshold();
++    return { ...mapUserAdmin(user), storageStatus: mapUserStorage(user, threshold).status };
++  }
++
++  async getStorage(auth: AuthDto, id: string): Promise<UserStorageResponseDto> {
++    const user = await this.findOrFail(id, {});
++    return mapUserStorage(user, await this.getQuotaWarningThreshold());
+   }
+ 
+   async update(auth: AuthDto, id: string, dto: UserAdminUpdateDto): Promise<UserAdminResponseDto> {
+@@ -189,6 +202,11 @@ export class UserAdminService extends BaseService {
+     this.resourceRepository.send({ userIds: [id], changed: [userPath] });
+   }
+ 
++  private async getQuotaWarningThreshold() {
++    const { user } = await this.getConfig({ withCache: true });
++    return user.quotaWarningThreshold;
++  }
++
+   private findOrFail(id: string, options: UserFindOptions) {
+     return findOrFail(() => this.userRepository.get(id, options), 'User');
+   }
