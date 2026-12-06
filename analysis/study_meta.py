@@ -80,10 +80,8 @@ def agent_sessions():
 
 def judge_sessions():
     acc = {"claude": empty(), "codex": empty()}
-    d = ROOT / "data" / "judge" / "out"
-    if not d.exists():
-        return acc
-    for f in d.glob("*__claude.out.json"):
+    dirs = [ROOT / "data" / "judge" / "out", ROOT / "data" / "judge" / "pilot" / "out"]
+    for f in [f for d in dirs if d.exists() for f in d.glob("*__claude.out.json")]:
         try:
             j = json.loads(f.read_text())
         except json.JSONDecodeError:
@@ -97,7 +95,7 @@ def judge_sessions():
             "turns": j.get("num_turns"),
         }
         add(acc["claude"], m, "opus-5.5-high")
-    for f in d.glob("*__codex.out.jsonl"):
+    for f in [f for d in dirs if d.exists() for f in d.glob("*__codex.out.jsonl")]:
         add(acc["codex"], codex_usage(f), "astra-6.2-high")
     return acc
 

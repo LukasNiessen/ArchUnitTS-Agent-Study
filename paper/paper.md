@@ -236,6 +236,12 @@ CI round. Each exposed ticket is classified into one of five classes:
   - full raw data;
   - null results reported with the same prominence as positive ones.
 
+**Agent environment:**
+- Both agent sandboxes forbid binding a local TCP port. Inside agent sessions on immich, the controller specs (supertest) therefore fail with `listen EPERM`. This affects every arm the same way and does not affect CI or evaluation, which run outside the sandbox.
+- Enabling local binding was possible for Claude Code but not for Codex: the machine's managed Codex requirements reject custom permission profiles. Both harnesses were kept identical rather than giving one of them a better environment (lab notebook, 14:59).
+- The main run was stopped after 3 minutes, before any ticket finished, while this was examined, and then restarted with fresh workspaces.
+- Claude Code agents had a `WebSearch` tool available; Codex agents had no web tool. Use of web tools is reported from the transcripts.
+
 **External validity:**
 - Three projects, twelve tickets and seven models.
 - The rules were written by the study, not by each project's maintainers.
