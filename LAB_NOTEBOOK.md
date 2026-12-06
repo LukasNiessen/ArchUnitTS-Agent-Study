@@ -319,3 +319,29 @@ Times are UTC.
 - Prewarm: 120 workspaces (core 96 + sweep 24) created in 2.4 min, no errors (`data/logs/prewarm-main.log`).
 - `run core,sweep --claude 8 --codex 4 --eval 0 --hours 6`, started 13:45:02 UTC, soft deadline 19:45:02 UTC (`data/logs/main-run.log`).
 - The first blocks are hono/Sonnet 4.6/r1 and P3/Sonnet 4.6/r1 (Claude), and P3/Astra/r1 (Codex), as in the seeded plan.
+
+## 2026-12-06 14:59: main run stopped after 3 min and restarted (agent-sandbox port binding)
+- While the first main-run tickets were running, a pilot transcript (Opus, immich IMM-301) showed that the **agent sandboxes block binding a local
+  TCP port**: immich's controller specs (supertest starts a server on port 0) fail with `listen EPERM` inside agent sessions. The pilot
+  transcripts confirm it for **every immich ticket in both harnesses and all arms**; hono and P3 never bind ports. CI and evaluation run
+  outside the agent sandbox and are not affected.
+- The run was stopped at 13:48 UTC, before any ticket had finished, so no main-run outcome existed. The 12 partially started chains
+  (hono/Sonnet 4.6/r1 and P3/Sonnet 4.6/r1 and P3/Astra/r1, all arms) were archived to `data/aborted/main-stopped-1/`, and their workspaces
+  were deleted and created afresh.
+- **Probe** (a cheap model runs a script that binds 127.0.0.1:0, connects to it, writes outside the workspace and fetches a public URL):
+  - Claude Code (current settings): bind `EPERM`. With `sandbox.network.allowLocalBinding: true`: bind and loopback ok, an outside write
+    is still `EPERM`, and the internet is still blocked.
+  - Codex (`--sandbox workspace-write`): bind `EPERM`, also with `sandbox_workspace_write.network_access=true`. A permission profile
+    extending `:workspace` with `network.allow_local_binding` is rejected by the machine's **managed Codex requirements** ("Configured
+    value for `permission_profile` is disallowed by requirements; falling back … to `:workspace`"). That is an IT-managed policy and was not worked around.
+- **Options considered:**
+  1. Enable binding for Claude only. That gives an asymmetric environment across harnesses on immich and changes the environment after the freeze.
+  2. Keep both sandboxes as frozen and piloted. That is symmetric, and the environment is unchanged.
+  3. Rewrite immich's test plumbing so it does not bind a port. That is an invasive study-made change to the OSS project, with a base rebuild and re-validation.
+- **Decision: option 2.**
+  - All hypotheses compare arms within a model, and the environment is identical across arms.
+  - Architecture specs do not bind ports, so their output in agent sessions is unaffected.
+  - CI feedback is clean.
+  - In the pilots, agents recognised the `EPERM` failures as environmental.
+  - Reported as a limitation: inside agent sessions on immich, the controller specs cannot run.
+- The main run restarts with a fresh 6 h soft deadline.
