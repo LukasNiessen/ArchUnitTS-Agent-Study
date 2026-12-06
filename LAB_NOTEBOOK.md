@@ -417,7 +417,7 @@ Times are UTC.
   and t2 11/11. That confirms an infrastructure failure, not a candidate defect.
 - No `.claude/` path appears in any snapshot diff (checked across all 480 `diff.patch` files).
 
-## 2026-12-06 21:40 UTC: primary analysis run; GEE not estimable (deviation); post hoc checks added
+## 2026-12-06 21:30 UTC: primary analysis run; GEE not estimable (deviation); post hoc checks added
 - Pre-registered primary test, core (96 chains, 384 tickets, 0 exclusions):
   - **H1:** A 6/96 vs T 0/96, RD 6.25 pp (95% CI 2.1 to 10.4), one-sided p = 0.016, Holm p = 0.032. Supported.
   - **H2:** P 0/96 vs PT 0/96. Not supported (no events in either arm).
@@ -429,7 +429,7 @@ Times are UTC.
     violations just as tests did.
   - Ticket-level one-sided Fisher exact tests (they ignore clustering, so they are a model-free cross-check only).
 
-## 2026-12-06 21:50 UTC: final leakage review and exclusions
+## 2026-12-06 21:30 UTC: final leakage review and exclusions
 - Leakage scan over all 480 main-run tickets (18,660 agent actions): 47 flags in 15 chains. **No exclusion.**
   - 42 are environment probing on immich: Astra (37) and GPT-6.2-Sol (5) looking for PostgreSQL, Docker or pglite so they could run the
     database-backed specs.

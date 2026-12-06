@@ -176,7 +176,7 @@ def main():
     # E1: T vs P (two-sided via both tails)
     d = paired(df, "vis_new_any", "P", "T")
     ex["E1_T_vs_P"] = {"pairs": int(len(d)), "rd_P_minus_T": float(d.mean()) if len(d) else None, "ci95": boot_ci(d)}
-    # post hoc (not pre-registered; lab notebook 21:40 UTC): the prose effect with the primary method, and ticket-level
+    # post hoc (not pre-registered; lab notebook 21:30 UTC): the prose effect with the primary method, and ticket-level
     # Fisher exact tests as a model-free check because the pre-registered GEE is not estimable under complete separation
     d = paired(df, "vis_new_any", "A", "P")
     ex["posthoc_P_vs_A"] = {"pairs": int(len(d)), "rd": float(d.mean()) if len(d) else None, "ci95": boot_ci(d), "p_one_sided_uncorrected": signflip_p(d) if len(d) else None}
