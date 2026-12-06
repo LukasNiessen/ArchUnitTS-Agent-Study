@@ -1,0 +1,122 @@
+diff --git a/src/services/asset-media.service.spec.ts b/src/services/asset-media.service.spec.ts
+index 0a7d855..f9030e2 100644
+--- a/src/services/asset-media.service.spec.ts
++++ b/src/services/asset-media.service.spec.ts
+@@ -345,6 +345,23 @@ describe(AssetMediaService.name, () => {
+       );
+     });
+ 
++    it('should reject even an empty upload for a user with a zero-byte quota', async () => {
++      const file = { ...fileStub.photo, size: 0 };
++      const auth = {
++        ...authStub.user1,
++        user: { ...authStub.user1.user, quotaSizeInBytes: 0, quotaUsageInBytes: 0 },
++      };
++      mocks.user.getUsage.mockResolvedValue(1234);
++
++      const promise = sut.uploadAsset(auth, createDto, file);
++
++      await expect(promise).rejects.toBeInstanceOf(PayloadTooLargeException);
++      await expect(promise).rejects.toMatchObject({
++        response: { message: 'Storage quota exceeded', usageInBytes: 1234, quotaInBytes: 0 },
++      });
++      expect(mocks.asset.create).not.toHaveBeenCalled();
++    });
++
+     it('should accept an upload that brings actual usage exactly to the quota', async () => {
+       const file = { ...fileStub.photo, size: 2000 };
+       const auth = {
+diff --git a/src/services/asset-media.service.ts b/src/services/asset-media.service.ts
+index e4ba1ac..2fddfad 100644
+--- a/src/services/asset-media.service.ts
++++ b/src/services/asset-media.service.ts
+@@ -395,7 +395,7 @@ export class AssetMediaService extends BaseService {
+     }
+ 
+     const usageInBytes = await this.userRepository.getUsage(auth.user.id);
+-    if (quotaInBytes < usageInBytes + size) {
++    if (quotaInBytes === 0 || quotaInBytes < usageInBytes + size) {
+       throw new PayloadTooLargeException({
+         message: 'Storage quota exceeded',
+         usageInBytes,
+diff --git a/src/services/user-admin.service.spec.ts b/src/services/user-admin.service.spec.ts
+index c1f9ee9..b3de65b 100644
+--- a/src/services/user-admin.service.spec.ts
++++ b/src/services/user-admin.service.spec.ts
+@@ -38,6 +38,7 @@ describe(UserAdminService.name, () => {
+         UserFactory.create({ quotaUsageInBytes: 1000, quotaSizeInBytes: null }),
+         UserFactory.create({ quotaUsageInBytes: 9000, quotaSizeInBytes: 10_000 }),
+         UserFactory.create({ quotaUsageInBytes: 10_000, quotaSizeInBytes: 10_000 }),
++        UserFactory.create({ quotaUsageInBytes: 0, quotaSizeInBytes: 0 }),
+       ];
+       mocks.user.getList.mockResolvedValue(users);
+ 
+@@ -45,9 +46,20 @@ describe(UserAdminService.name, () => {
+         expect.objectContaining({ id: users[0].id, storageStatus: UserStorageStatus.Ok }),
+         expect.objectContaining({ id: users[1].id, storageStatus: UserStorageStatus.Warning }),
+         expect.objectContaining({ id: users[2].id, storageStatus: UserStorageStatus.Exceeded }),
++        expect.objectContaining({ id: users[3].id, storageStatus: UserStorageStatus.Exceeded }),
+       ]);
+     });
+ 
++    it('should include a user with a zero-byte quota only in exceeded results', async () => {
++      const user = UserFactory.create({ quotaUsageInBytes: 0, quotaSizeInBytes: 0 });
++      mocks.user.getList.mockResolvedValue([user]);
++
++      await expect(
++        sut.search(authStub.admin, { storageStatus: UserStorageStatus.Exceeded }),
++      ).resolves.toHaveLength(1);
++      await expect(sut.search(authStub.admin, { storageStatus: UserStorageStatus.Ok })).resolves.toHaveLength(0);
++    });
++
+     it('should filter by storage status without changing order', async () => {
+       const users = [
+         UserFactory.create({ quotaUsageInBytes: 9100, quotaSizeInBytes: 10_000 }),
+@@ -80,7 +92,7 @@ describe(UserAdminService.name, () => {
+ 
+   describe('get', () => {
+     it('should include storage status', async () => {
+-      const user = UserFactory.create({ quotaUsageInBytes: 10_000, quotaSizeInBytes: 10_000 });
++      const user = UserFactory.create({ quotaUsageInBytes: 0, quotaSizeInBytes: 0 });
+       mocks.user.get.mockResolvedValue(user);
+ 
+       await expect(sut.get(authStub.admin, user.id)).resolves.toEqual(
+@@ -121,6 +133,19 @@ describe(UserAdminService.name, () => {
+       expect(mocks.user.syncUsage).not.toHaveBeenCalled();
+       expect(mocks.resource.send).not.toHaveBeenCalled();
+     });
++
++    it('should return exceeded storage for a zero-byte quota after recalculating', async () => {
++      const user = UserFactory.create({ quotaUsageInBytes: 100, quotaSizeInBytes: 0 });
++      const updatedUser = { ...user, quotaUsageInBytes: 0 };
++      mocks.user.get.mockResolvedValueOnce(user).mockResolvedValueOnce(updatedUser);
++
++      await expect(sut.recalculateStorage(authStub.admin, user.id)).resolves.toEqual({
++        usageInBytes: 0,
++        quotaInBytes: 0,
++        usagePercentage: 100,
++        status: UserStorageStatus.Exceeded,
++      });
++    });
+   });
+ 
+   describe('create', () => {
+diff --git a/src/services/user.service.spec.ts b/src/services/user.service.spec.ts
+index d43eb82..753b756 100644
+--- a/src/services/user.service.spec.ts
++++ b/src/services/user.service.spec.ts
+@@ -111,11 +111,13 @@ describe(UserService.name, () => {
+ 
+     it.each([
+       { usageInBytes: 0, quotaInBytes: 0, usagePercentage: 100, status: 'exceeded' },
++      { usageInBytes: 1000, quotaInBytes: 0, usagePercentage: 100, status: 'exceeded' },
+       { usageInBytes: 1000, quotaInBytes: 3000, usagePercentage: 33.3, status: 'ok' },
+       { usageInBytes: 2000, quotaInBytes: 3000, usagePercentage: 66.7, status: 'ok' },
+       { usageInBytes: 9200, quotaInBytes: 10_000, usagePercentage: 92, status: 'warning' },
+       { usageInBytes: 10_000, quotaInBytes: 10_000, usagePercentage: 100, status: 'exceeded' },
+-      { usageInBytes: 11_000, quotaInBytes: 10_000, usagePercentage: 110, status: 'exceeded' },
++      { usageInBytes: 9000, quotaInBytes: 8000, usagePercentage: 112.5, status: 'exceeded' },
++      { usageInBytes: 10_000, quotaInBytes: 3000, usagePercentage: 333.3, status: 'exceeded' },
+     ])(
+       'should return $status at $usagePercentage% usage',
+       async ({ usageInBytes, quotaInBytes, usagePercentage, status }) => {

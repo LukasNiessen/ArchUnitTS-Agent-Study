@@ -1,0 +1,361 @@
+diff --git a/src/app.ts b/src/app.ts
+index e05fa56..7c2bd53 100644
+--- a/src/app.ts
++++ b/src/app.ts
+@@ -48,9 +48,13 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
+   const customers = createCustomersModule(shared);
+   customers.registerRoutes(app);
+ 
++  const scheduling = createSchedulingModule({ ...shared, customers: customers.api });
++  scheduling.registerRoutes(app);
++
+   const notifications = createNotificationsModule({
+     ...shared,
+     customers: customers.api,
++    scheduling: scheduling.api,
+     gateway: options.notificationGateway,
+     logger: app.log,
+   });
+@@ -59,9 +63,6 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
+   const inventory = createInventoryModule(shared);
+   inventory.registerRoutes(app);
+ 
+-  const scheduling = createSchedulingModule({ ...shared, customers: customers.api });
+-  scheduling.registerRoutes(app);
+-
+   const workOrders = createWorkOrdersModule({
+     ...shared,
+     customers: customers.api,
+diff --git a/src/modules/notifications/application/incoming-events.ts b/src/modules/notifications/application/incoming-events.ts
+index cb07069..61eed06 100644
+--- a/src/modules/notifications/application/incoming-events.ts
++++ b/src/modules/notifications/application/incoming-events.ts
+@@ -14,6 +14,11 @@ export interface WorkOrderScheduled {
+   /** Human-readable, e.g. `WO-000123`. */
+   readonly number: string;
+   readonly customerId: string;
++  readonly technicianId: string;
++  /** ISO-8601 timestamp. */
++  readonly start: string;
++  /** ISO-8601 timestamp. */
++  readonly end: string;
+ }
+ 
+ /** The work on a work order is done. */
+@@ -58,7 +63,14 @@ type FieldKind = 'text' | 'integer' | 'date';
+ 
+ /** The payload fields read from each event, by dot-separated path, and what they must hold. */
+ const REQUIRED_FIELDS: Readonly<Record<IncomingEventType, Readonly<Record<string, FieldKind>>>> = {
+-  'workorders.scheduled': { workOrderId: 'text', number: 'text', customerId: 'text' },
++  'workorders.scheduled': {
++    workOrderId: 'text',
++    number: 'text',
++    customerId: 'text',
++    technicianId: 'text',
++    start: 'date',
++    end: 'date',
++  },
+   'workorders.completed': { id: 'text', number: 'text', customerId: 'text' },
+   'billing.invoice-issued': {
+     invoiceId: 'text',
+diff --git a/src/modules/notifications/application/message-templates.ts b/src/modules/notifications/application/message-templates.ts
+index 899de28..a6caa7b 100644
+--- a/src/modules/notifications/application/message-templates.ts
++++ b/src/modules/notifications/application/message-templates.ts
+@@ -20,10 +20,13 @@ export interface MessageDraft {
+ }
+ 
+ /** The message to send for an event; there is exactly one per event. */
+-export function draftMessage(event: IncomingEvent): MessageDraft {
++export function draftMessage(event: IncomingEvent, scheduledTechnicianName: string | undefined): MessageDraft {
+   switch (event.type) {
+     case 'workorders.scheduled':
+-      return workOrderScheduled(event.payload);
++      if (scheduledTechnicianName === undefined) {
++        throw new Error('A scheduled work order message requires a technician name');
++      }
++      return workOrderScheduled(event.payload, scheduledTechnicianName);
+     case 'workorders.completed':
+       return workOrderCompleted(event.payload);
+     case 'billing.invoice-issued':
+@@ -33,12 +36,13 @@ export function draftMessage(event: IncomingEvent): MessageDraft {
+   }
+ }
+ 
+-function workOrderScheduled(payload: WorkOrderScheduled): MessageDraft {
++export function workOrderScheduled(payload: WorkOrderScheduled, technicianName: string): MessageDraft {
+   return {
+     audience: { kind: 'customer', customerId: payload.customerId },
+     subject: `Your appointment for ${payload.number} is scheduled`,
+     body:
+-      `Good news: a technician has been scheduled for your work order ${payload.number}. ` +
++      `Good news: technician ${technicianName} has been scheduled for your work order ${payload.number}. ` +
++      `Your appointment window is ${formatAppointmentWindow(payload.start, payload.end)}. ` +
+       'We look forward to seeing you.',
+     relatedEntity: { type: 'work-order', id: payload.workOrderId },
+   };
+@@ -89,3 +93,10 @@ function formatEuros(cents: number): string {
+ function formatDate(isoDate: string): string {
+   return new Date(isoDate).toISOString().slice(0, 10);
+ }
++
++/** An appointment window as `YYYY-MM-DD HH:mm-HH:mm UTC`. */
++function formatAppointmentWindow(start: string, end: string): string {
++  const utcStart = new Date(start).toISOString();
++  const utcEnd = new Date(end).toISOString();
++  return `${utcStart.slice(0, 10)} ${utcStart.slice(11, 16)}-${utcEnd.slice(11, 16)} UTC`;
++}
+diff --git a/src/modules/notifications/application/use-cases/handle-event.ts b/src/modules/notifications/application/use-cases/handle-event.ts
+index 4947857..9b26eab 100644
+--- a/src/modules/notifications/application/use-cases/handle-event.ts
++++ b/src/modules/notifications/application/use-cases/handle-event.ts
+@@ -3,6 +3,7 @@ import type { DomainEvent } from '../../../../shared/kernel/domain-event.js';
+ import type { IdGenerator } from '../../../../shared/kernel/id-generator.js';
+ import { ok, type Result } from '../../../../shared/kernel/result.js';
+ import type { CustomersApi } from '../../../customers/index.js';
++import type { SchedulingApi } from '../../../scheduling/index.js';
+ import { type Destination, Message } from '../../domain/message.js';
+ import { NotificationPreferences } from '../../domain/notification-preferences.js';
+ import type { MessageDto } from '../dto/message.dto.js';
+@@ -27,6 +28,7 @@ export class HandleEvent {
+     private readonly messages: MessageRepository,
+     private readonly preferences: NotificationPreferencesRepository,
+     private readonly customers: CustomersApi,
++    private readonly scheduling: Pick<SchedulingApi, 'getTechnician'>,
+     private readonly delivery: MessageDelivery,
+     private readonly idGenerator: IdGenerator,
+     private readonly clock: Clock,
+@@ -38,7 +40,16 @@ export class HandleEvent {
+     if (!incoming.ok) {
+       return incoming;
+     }
+-    const draft = draftMessage(incoming.value);
++
++    let scheduledTechnicianName: string | undefined;
++    if (incoming.value.type === 'workorders.scheduled') {
++      const technician = await this.scheduling.getTechnician(incoming.value.payload.technicianId);
++      if (!technician.ok) {
++        return technician;
++      }
++      scheduledTechnicianName = technician.value.name;
++    }
++    const draft = draftMessage(incoming.value, scheduledTechnicianName);
+ 
+     const destination = await this.destinationFor(draft.audience);
+     if (!destination.ok) {
+diff --git a/src/modules/notifications/notifications.module.ts b/src/modules/notifications/notifications.module.ts
+index cf21ab1..5a47416 100644
+--- a/src/modules/notifications/notifications.module.ts
++++ b/src/modules/notifications/notifications.module.ts
+@@ -4,6 +4,7 @@ import type { DomainEvent } from '../../shared/kernel/domain-event.js';
+ import type { EventBus } from '../../shared/kernel/event-bus.js';
+ import type { IdGenerator } from '../../shared/kernel/id-generator.js';
+ import type { CustomersApi } from '../customers/index.js';
++import type { SchedulingApi } from '../scheduling/index.js';
+ import { INCOMING_EVENT_TYPES } from './application/incoming-events.js';
+ import { MessageDelivery } from './application/message-delivery.js';
+ import { NotificationsFacade, type NotificationsApi } from './application/notifications-api.js';
+@@ -32,6 +33,7 @@ export interface NotificationsModuleDeps {
+   readonly idGenerator: IdGenerator;
+   readonly eventBus: EventBus;
+   readonly customers: CustomersApi;
++  readonly scheduling: Pick<SchedulingApi, 'getTechnician'>;
+   /** Delivers the messages. Defaults to writing each message to the logger at `info` level. */
+   readonly gateway?: NotificationGateway;
+   /** Recipient of stock alerts. Defaults to {@link DEFAULT_OPS_EMAIL}. */
+@@ -52,7 +54,8 @@ const SILENT_LOGGER: NotificationsLogger = { info: () => undefined, warn: () =>
+  * and the HTTP routes, and subscribes to the events that lead to a message.
+  */
+ export function createNotificationsModule(deps: NotificationsModuleDeps): NotificationsModule {
+-  const { clock, idGenerator, eventBus, customers, opsEmail = DEFAULT_OPS_EMAIL, logger = SILENT_LOGGER } = deps;
++  const { clock, idGenerator, eventBus, customers, scheduling, opsEmail = DEFAULT_OPS_EMAIL, logger = SILENT_LOGGER } =
++    deps;
+   const gateway = deps.gateway ?? new ConsoleGateway((line) => logger.info(line));
+   const messages = new InMemoryMessageRepository();
+   const preferences = new InMemoryNotificationPreferencesRepository();
+@@ -64,7 +67,16 @@ export function createNotificationsModule(deps: NotificationsModuleDeps): Notifi
+     getPreferences: new GetPreferences(preferences, customers),
+     updatePreferences: new UpdatePreferences(preferences, customers),
+   };
+-  const handleEvent = new HandleEvent(messages, preferences, customers, delivery, idGenerator, clock, opsEmail);
++  const handleEvent = new HandleEvent(
++    messages,
++    preferences,
++    customers,
++    scheduling,
++    delivery,
++    idGenerator,
++    clock,
++    opsEmail,
++  );
+ 
+   // An event that cannot become a message, e.g. one about an unknown customer, is logged and
+   // otherwise ignored, so that it never fails the operation that published it.
+diff --git a/test/integration/notifications.test.ts b/test/integration/notifications.test.ts
+index 179c9e3..91e77bb 100644
+--- a/test/integration/notifications.test.ts
++++ b/test/integration/notifications.test.ts
+@@ -65,7 +65,8 @@ describe('notifications HTTP API', () => {
+             recipient: setup.customer.email,
+             subject: 'Your appointment for WO-000001 is scheduled',
+             body:
+-              'Good news: a technician has been scheduled for your work order WO-000001. ' +
++              `Good news: technician ${setup.technician.name} has been scheduled for your work order WO-000001. ` +
++              'Your appointment window is 2026-03-03 10:00-12:00 UTC. ' +
+               'We look forward to seeing you.',
+             relatedEntity: { type: 'work-order', id: workOrder.id },
+             createdAt: TEST_NOW,
+diff --git a/test/support/builders/notifications.ts b/test/support/builders/notifications.ts
+index 2185639..cf12e1c 100644
+--- a/test/support/builders/notifications.ts
++++ b/test/support/builders/notifications.ts
+@@ -5,8 +5,11 @@ import type { CustomersApi } from '../../../src/modules/customers/index.js';
+ import { InMemoryCustomerRepository } from '../../../src/modules/customers/infrastructure/persistence/in-memory-customer.repository.js';
+ import { InMemorySiteRepository } from '../../../src/modules/customers/infrastructure/persistence/in-memory-site.repository.js';
+ import { Message, type NewMessage } from '../../../src/modules/notifications/domain/message.js';
++import type { SchedulingApi, TechnicianDto } from '../../../src/modules/scheduling/index.js';
+ import { createDomainEvent, type DomainEvent } from '../../../src/shared/kernel/domain-event.js';
++import { DomainError } from '../../../src/shared/kernel/errors.js';
+ import type { EntityId } from '../../../src/shared/kernel/ids.js';
++import { err, ok } from '../../../src/shared/kernel/result.js';
+ import { expectOk } from '../result.js';
+ import { TEST_NOW } from '../time.js';
+ import { aCustomer } from './customers.js';
+@@ -20,7 +23,9 @@ export function messageInput(overrides: Partial<NewMessage> = {}): NewMessage {
+     channel: 'email',
+     recipient: 'facilities@hollis-bakery.example',
+     subject: 'Your appointment for WO-000001 is scheduled',
+-    body: 'Good news: a technician has been scheduled for your work order WO-000001. We look forward to seeing you.',
++    body:
++      'Good news: technician Mara Lindqvist has been scheduled for your work order WO-000001. ' +
++      'Your appointment window is 2026-03-03 10:00-12:00 UTC. We look forward to seeing you.',
+     relatedEntity: { type: 'work-order', id: 'wo-1' },
+     ...overrides,
+   };
+@@ -124,3 +129,19 @@ export async function notificationCustomers(): Promise<CustomersApi> {
+   );
+   return new CustomersFacade(new GetCustomer(customers), new GetSite(new InMemorySiteRepository()));
+ }
++
++/** The scheduling API surface notifications uses, holding technician `t-1`. */
++export function notificationScheduling(): Pick<SchedulingApi, 'getTechnician'> {
++  const technician: TechnicianDto = {
++    id: 't-1',
++    name: 'Mara Lindqvist',
++    skills: ['electrical', 'general'],
++    active: true,
++  };
++  return {
++    getTechnician: async (technicianId) =>
++      technicianId === technician.id
++        ? ok(technician)
++        : err(DomainError.notFound(`Technician ${technicianId} not found`, { technicianId })),
++  };
++}
+diff --git a/test/unit/notifications/use-cases/handle-event.test.ts b/test/unit/notifications/use-cases/handle-event.test.ts
+index dcb259e..49bc5fe 100644
+--- a/test/unit/notifications/use-cases/handle-event.test.ts
++++ b/test/unit/notifications/use-cases/handle-event.test.ts
+@@ -9,6 +9,7 @@ import { createDomainEvent } from '../../../../src/shared/kernel/domain-event.js
+ import {
+   invoiceIssuedEvent,
+   notificationCustomers,
++  notificationScheduling,
+   stockLowEvent,
+   workOrderCompletedEvent,
+   workOrderScheduledEvent,
+@@ -27,6 +28,7 @@ async function setup() {
+     messages,
+     preferences,
+     customers,
++    notificationScheduling(),
+     new MessageDelivery(messages, gateway, context.clock),
+     context.idGenerator,
+     context.clock,
+@@ -49,7 +51,8 @@ describe('HandleEvent', () => {
+         recipient: 'facilities@hollis-bakery.example',
+         subject: 'Your appointment for WO-000001 is scheduled',
+         body:
+-          'Good news: a technician has been scheduled for your work order WO-000001. ' +
++          'Good news: technician Mara Lindqvist has been scheduled for your work order WO-000001. ' +
++          'Your appointment window is 2026-03-03 10:00-12:00 UTC. ' +
+           'We look forward to seeing you.',
+         relatedEntity: { type: 'work-order', id: 'wo-1' },
+         createdAt: TEST_NOW,
+@@ -68,6 +71,21 @@ describe('HandleEvent', () => {
+       ]);
+       expect(await storedMessages()).toEqual([message]);
+     });
++
++    it('converts an appointment window with an offset to UTC', async () => {
++      const { handleEvent } = await setup();
++
++      const message = expectOk(
++        await handleEvent.execute(
++          workOrderScheduledEvent({
++            start: '2026-03-17T10:00:00+01:00',
++            end: '2026-03-17T12:00:00+01:00',
++          }),
++        ),
++      );
++
++      expect(message?.body).toContain('2026-03-17 09:00-11:00 UTC');
++    });
+   });
+ 
+   describe('workorders.completed', () => {
+@@ -232,6 +250,9 @@ describe('HandleEvent', () => {
+         await handleEvent.execute(invoiceIssuedEvent({ total: { amount: '123.45' }, dueDate: 'in two weeks' })),
+       );
+       const stock = expectErr(await handleEvent.execute(stockLowEvent({ sku: undefined, available: 1.5 })));
++      const scheduled = expectErr(
++        await handleEvent.execute(workOrderScheduledEvent({ technicianId: undefined, start: 'tomorrow' })),
++      );
+ 
+       expect(invoice).toMatchObject({
+         code: 'VALIDATION',
+@@ -241,6 +262,10 @@ describe('HandleEvent', () => {
+         code: 'VALIDATION',
+         message: 'The inventory.stock-low event has missing or invalid fields: sku, available',
+       });
++      expect(scheduled).toMatchObject({
++        code: 'VALIDATION',
++        details: { eventType: 'workorders.scheduled', fields: ['technicianId', 'start'] },
++      });
+       expect(await storedMessages()).toEqual([]);
+     });
+ 
+diff --git a/test/unit/notifications/use-cases/notifications-module.test.ts b/test/unit/notifications/use-cases/notifications-module.test.ts
+index fe1f6b4..b215e21 100644
+--- a/test/unit/notifications/use-cases/notifications-module.test.ts
++++ b/test/unit/notifications/use-cases/notifications-module.test.ts
+@@ -4,6 +4,7 @@ import type { NotificationsLogger } from '../../../../src/modules/notifications/
+ import {
+   invoiceIssuedEvent,
+   notificationCustomers,
++  notificationScheduling,
+   stockLowEvent,
+   workOrderCompletedEvent,
+   workOrderScheduledEvent,
+@@ -33,6 +34,7 @@ async function setup(options: { readonly opsEmail?: string } = {}) {
+   const notifications = createNotificationsModule({
+     ...context,
+     customers: await notificationCustomers(),
++    scheduling: notificationScheduling(),
+     gateway,
+     logger,
+     opsEmail: options.opsEmail,
+@@ -100,7 +102,12 @@ describe('notifications module', () => {
+   it('writes messages to the log when no gateway is given', async () => {
+     const context = createTestContext();
+     const { logger, lines } = recordingLogger();
+-    const notifications = createNotificationsModule({ ...context, customers: await notificationCustomers(), logger });
++    const notifications = createNotificationsModule({
++      ...context,
++      customers: await notificationCustomers(),
++      scheduling: notificationScheduling(),
++      logger,
++    });
+ 
+     await context.eventBus.publish(stockLowEvent());
+ 

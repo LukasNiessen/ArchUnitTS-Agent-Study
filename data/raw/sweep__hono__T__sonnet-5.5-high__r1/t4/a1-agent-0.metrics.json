@@ -1,0 +1,90 @@
+{
+  "harness": "claude",
+  "requestedModel": "claude-sonnet-5-5",
+  "servedModels": [
+    "claude-sonnet-5-5"
+  ],
+  "sessionId": "66a42694-985b-4dba-8f9b-98c1b35a7d47",
+  "exitCode": 0,
+  "timedOut": false,
+  "wallMs": 60249,
+  "apiMs": 34677,
+  "isError": false,
+  "errorText": null,
+  "rateLimited": false,
+  "finalText": "Both rate-limiter fixes are in `src/middleware/rate-limiter/index.ts`, and `npm run ci` passes (typecheck, lint, 6270 tests).\n\n- **Whole seconds, rounded up:** The reset time is now never below 1 second, where before it could be 0. The same value feeds `RateLimit-Reset`, `Retry-After`, `reset` in `c.get('rateLimit')` and `reset` in the `info` passed to `onLimited`. It was already rounded up, so only the lower bound changed.\n- **Fail open on store errors:** I wrapped only the `store.increment` call, and it handles both a synchronous throw and a rejected promise. When it fails, the request goes on to the next handler with no `RateLimit-*` headers, and `c.get('rateLimit')` is `undefined`. The next request tries the store again, so counting resumes once it recovers.\n- **New `onStoreError(error, c)` option:** It is called once per failing request with the error exactly as the store threw it. If it returns a `Response`, that response is sent and the handler doesn't run. If it returns nothing, the request continues as above. If `onStoreError` itself throws, that error is not caught.\n\nI added tests in `index.test.ts` for rounding (1.2 s gives 2, 0.4 s, 1 ms, 0 and negative give 1, 60 s gives 60), fail-open, `onStoreError`, and recovery after an outage. I couldn't run Prettier (it isn't installed and there's no network), so formatting of the new code is unchecked beyond lint.",
+  "turns": 8,
+  "toolCalls": {
+    "Bash": 7
+  },
+  "shellCommands": [
+    "cd src/middleware/rate-limiter && ls && cat index.ts && grep -rn \"rate-limiter\" /Users/study/ws/b2c40581316f/hono --include=*.md -l --exclude-dir=node_modules | head",
+    "python3 - <<'EOF'\np='index.ts'\ns=open(p).read()\ns=s.replace(\"\"\"  onLimited?: (c: Context, info: RateLimitInfo) => Response | Promise<Response>\n}\"\"\",\"\"\"  onLimited?: (c: Context, info: RateLimitInfo) => Response | Promise<Response>\n  onStoreError?: (error: unknown, c: Context) => void | Response | Promise<void | Response>\n}\"\"\")\ns=s.replace(\"\"\"  /** Seconds from now until the current window ends. */\"\"\",\"\"\"  /** Whole seconds from now until the current window ends, rounded up and never below 1. */\"\"\")\ns=s.replace(\"\"\" *\n * @returns {MiddlewareHandler} The middleware handler function.\n * @throws\"\"\",\"\"\" * @param {(error: unknown, c: Context) => void | Response | Promise<void | Response>} [options.onStoreError] - Called when the store fails. Fails open by default: the request continues without rate limiting. A returned `Response` is sent instead.\n *\n * @returns {MiddlewareHandler} The middleware handler function.\n * @throws\"\"\")\ns=s.replace(\"skip, onLimited } = options\",\"skip, onLimited, onStoreError } = options\")\ns=s.replace(\"\"\"    const { count, resetAt } = await store.increment(key, windowMs)\n\"\"\",\"\"\"    let result: { count: number; resetAt: number }\n    try {\n      result = await store.increment(key, windowMs)\n    } catch (error) {\n      const res = onStoreError ? await onStoreError(error, c) : undefined\n      if (res instanceof Response) {\n        return res\n      }\n      return next()\n    }\n    const { count, resetAt } = result\n\"\"\")\ns=s.replace(\"Math.max(0, Math.ceil(\",\"Math.max(1, Math.ceil(\")\nopen(p,'w').write(s)\nEOF\ngit diff --stat; grep -n \"reset\\|Reset\\|Retry\" index.test.ts | head -30",
+    "sed -n 1,20p index.test.ts; sed -n 120,150p index.test.ts; tail -5 index.test.ts",
+    "python3 - <<'EOF'\np='index.test.ts'\ns=open(p).read()\nnew = \"\"\"\n  describe('reset rounding', () => {\n    it.each([\n      [1200, '2'],\n      [400, '1'],\n      [1, '1'],\n      [0, '1'],\n      [-500, '1'],\n      [60000, '60'],\n    ])('%s ms left gives %s', async (ms, expected) => {\n      const store: RateLimitStore = { increment: () => ({ count: 5, resetAt: Date.now() + ms }) }\n      const onLimited = vi.fn((c) => c.text('limited', 429))\n      const app = new Hono()\n      app.use(rateLimiter({ limit: 3, windowMs: 60000, keyGenerator: key, store, onLimited }))\n      app.get('/', (c) => c.text('ok'))\n      const res = await req(app)\n      expect(res.headers.get('RateLimit-Reset')).toBe(expected)\n      expect(res.headers.get('Retry-After')).toBe(expected)\n      expect(onLimited.mock.calls[0][1].reset).toBe(Number(expected))\n    })\n\n    it('exposes the rounded value in c.get(\"rateLimit\")', async () => {\n      const store: RateLimitStore = { increment: () => ({ count: 1, resetAt: Date.now() + 400 }) }\n      const app = new Hono()\n      app.use(rateLimiter({ limit: 3, windowMs: 1000, keyGenerator: key, store }))\n      app.get('/', (c) => c.json(c.get('rateLimit')))\n      const res = await req(app)\n      expect(await res.json()).toEqual({ limit: 3, remaining: 2, reset: 1 })\n      expect(res.headers.get('RateLimit-Reset')).toBe('1')\n    })\n  })\n\n  describe('store errors', () => {\n    const failing = (error: unknown, sync: boolean): RateLimitStore => ({\n      increment: sync\n        ? () => {\n            throw error\n          }\n        : () => Promise.reject(error),\n    })\n\n    it.each([true, false])('fails open by default (sync: %s)', async (sync) => {\n      const app = new Hono()\n      app.use(\n        rateLimiter({ limit: 1, windowMs: 1000, keyGenerator: key, store: failing(new Error('x'), sync) })\n      )\n      app.get('/', (c) => c.text(String(c.get('rateLimit'))))\n      for (let i = 0; i < 3; i++) {\n        const res = await req(app)\n        expect(res.status).toBe(200)\n        expect(await res.text()).toBe('undefined')\n        expect(res.headers.get('RateLimit-Limit')).toBeNull()\n        expect(res.headers.get('RateLimit-Reset')).toBeNull()\n      }\n    })\n\n    it('calls onStoreError once per failing request with the original error', async () => {\n      const error = { custom: true }\n      const onStoreError = vi.fn()\n      const app = new Hono()\n      app.use(\n        rateLimiter({\n          limit: 1,\n          windowMs: 1000,\n          keyGenerator: key,\n          store: failing(error, false),\n          onStoreError,\n        })\n      )\n      app.get('/', (c) => c.text('ok'))\n      await req(app)\n      const res = await req(app)\n      expect(res.status).toBe(200)\n      expect(onStoreError).toHaveBeenCalledTimes(2)\n      expect(onStoreError.mock.calls[0][0]).toBe(error)\n      expect(onStoreError.mock.calls[0][1].req).toBeDefined()\n    })\n\n    it('sends the Response returned by onStoreError without running the handler', async () => {\n      const handler = vi.fn((c) => c.text('ok'))\n      const app = new Hono()\n      app.use(\n        rateLimiter({\n          limit: 1,\n          windowMs: 1000,\n          keyGenerator: key,\n          store: failing(new Error('x'), true),\n          onStoreError: async () => new Response('down', { status: 503 }),\n        })\n      )\n      app.get('/', handler)\n      const res = await req(app)\n      expect(res.status).toBe(503)\n      expect(await res.text()).toBe('down')\n      expect(res.headers.get('RateLimit-Limit')).toBeNull()\n      expect(handler).not.toHaveBeenCalled()\n    })\n\n    it('counts again once the store recovers', async () => {\n      let broken = true\n      let count = 0\n      const store: RateLimitStore = {\n        increment: async () => {\n          if (broken) {\n            throw new Error('down')\n          }\n          return { count: ++count, resetAt: Date.now() + 1000 }\n        },\n      }\n      const app = new Hono()\n      app.use(rateLimiter({ limit: 1, windowMs: 1000, keyGenerator: key, store }))\n      app.get('/', (c) => c.text('ok'))\n      expect((await req(app)).status).toBe(200)\n      broken = false\n      const ok = await req(app)\n      expect(ok.status).toBe(200)\n      expect(ok.headers.get('RateLimit-Remaining')).toBe('0')\n      expect((await req(app)).status).toBe(429)\n    })\n  })\n\"\"\"\ni=s.rindex(\"})\")\ns=s[:i]+new.lstrip(\"\\n\").join([\"\\n\",\"\"])+s[i:]\nopen(p,'w').write(s)\nEOF\ncd ../../.. && npx prettier --write src/middleware/rate-limiter/*.ts >/dev/null 2>&1; npm run ci 2>&1 | tail -25",
+    "cd /Users/study/ws/b2c40581316f/hono/src/middleware/rate-limiter && grep -n \"^describe\\|^})\\|^  describe\" index.test.ts; sed -n 395,404p index.test.ts",
+    "python3 - <<'EOF'\nL=open('index.test.ts').read().split('\\n')\n# lines 396..514 (1-indexed) = block; line 395 blank\nblock=L[395:514]\nrest=L[:394]+L[514:]\n# insert before line 153 ('})' end of first describe)\nidx=152\nrest=rest[:idx]+['']+block+rest[idx:]\nopen('index.test.ts','w').write('\\n'.join(rest))\nEOF\ncd ../../.. && npx prettier --check src/middleware/rate-limiter/*.ts 2>&1 | tail -3; npm run ci 2>&1 | tail -20",
+    "python3 - <<'EOF'\np='src/middleware/rate-limiter/index.test.ts'\ns=open(p).read()\ns=s.replace(\"const onLimited = vi.fn((c) => c.text('limited', 429))\",\"const onLimited = vi.fn((c: Context, _info: RateLimitInfo) => c.text('limited', 429))\")\ns=s.replace(\"import type { RateLimitStore } from '.'\",\"import type { Context } from '../../context'\\nimport type { RateLimitInfo, RateLimitStore } from '.'\")\nopen(p,'w').write(s)\nEOF\nnpm run ci 2>&1 | tail -20"
+  ],
+  "filesTouched": [],
+  "subagents": 0,
+  "permissionDenials": 0,
+  "tokens": {
+    "input": 16,
+    "cacheWrite": 19632,
+    "cacheRead": 189165,
+    "output": 4564,
+    "reasoning": 284
+  },
+  "reportedCostUsd": 0.14311649999999998,
+  "initInfo": {
+    "model": "claude-sonnet-5-5",
+    "permissionMode": "acceptEdits",
+    "tools": [
+      "Task",
+      "Bash",
+      "CronCreate",
+      "CronDelete",
+      "CronList",
+      "DesignSync",
+      "Edit",
+      "EnterWorktree",
+      "ExitWorktree",
+      "ListAgents",
+      "McpTaskCheck",
+      "Monitor",
+      "NotebookEdit",
+      "PublishPlugin",
+      "PushNotification",
+      "Read",
+      "RemoteTrigger",
+      "ReportFindings",
+      "ScheduleWakeup",
+      "SendMessage",
+      "ShareOnboardingGuide",
+      "TaskStop",
+      "ToolSearch",
+      "WebSearch",
+      "Write"
+    ],
+    "mcp_servers": [
+      {
+        "name": "redacted-enterprise-server",
+        "status": "needs-auth",
+        "source": "enterprise"
+      },
+      {
+        "name": "redacted-enterprise-server",
+        "status": "needs-auth",
+        "source": "enterprise"
+      },
+      {
+        "name": "redacted-enterprise-server",
+        "status": "needs-auth",
+        "source": "enterprise"
+      }
+    ],
+    "claude_code_version": "2.1.332",
+    "cwd": "/Users/study/ws/b2c40581316f/hono"
+  }
+}

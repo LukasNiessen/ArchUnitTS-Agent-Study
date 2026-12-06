@@ -1,0 +1,157 @@
+diff --git a/src/modules/scheduling/application/use-cases/find-available-technicians.ts b/src/modules/scheduling/application/use-cases/find-available-technicians.ts
+index d10ec87..09510bf 100644
+--- a/src/modules/scheduling/application/use-cases/find-available-technicians.ts
++++ b/src/modules/scheduling/application/use-cases/find-available-technicians.ts
+@@ -1,10 +1,8 @@
+ import type { DateRange } from '../../../../shared/kernel/date-range.js';
+-import type { EntityId } from '../../../../shared/kernel/ids.js';
+ import { ok, type Result } from '../../../../shared/kernel/result.js';
+-import { findClash } from '../../domain/appointment.js';
++import type { Appointment } from '../../domain/appointment.js';
+ import { parsePeriod } from '../../domain/period.js';
+ import type { Skill } from '../../domain/skill.js';
+-import type { Technician } from '../../domain/technician.js';
+ import type { TechnicianDto } from '../dto/technician.dto.js';
+ import { toTechnicianDto } from '../dto/technician.mapper.js';
+ import type { AppointmentRepository } from '../ports/appointment-repository.js';
+@@ -35,20 +33,28 @@ export class FindAvailableTechnicians {
+       return period;
+     }
+ 
+-    const technicians = await this.technicians.findAll({ skill: input.skill, active: true });
+-    const candidates = technicians.filter((technician) => technician.checkCanTake(input.skill, period.value).ok);
++    const [technicians, appointments] = await Promise.all([
++      this.technicians.findAll({ skill: input.skill, active: true }),
++      this.appointments.findAll(),
++    ]);
++
++    const busyTechnicianIds = buildBusySet(appointments, period.value);
++
++    const available = technicians.filter(
++      (technician) =>
++        technician.checkCanTake(input.skill, period.value).ok && !busyTechnicianIds.has(technician.id),
++    );
+ 
+-    const available: Technician[] = [];
+-    for (const technician of candidates) {
+-      if (!(await this.hasClash(technician.id, period.value))) {
+-        available.push(technician);
+-      }
+-    }
+     return ok(available.map(toTechnicianDto));
+   }
++}
+ 
+-  private async hasClash(technicianId: EntityId, period: DateRange): Promise<boolean> {
+-    const appointments = await this.appointments.findAll();
+-    return findClash(appointments, technicianId, period) !== undefined;
++function buildBusySet(appointments: readonly Appointment[], period: DateRange): Set<string> {
++  const busy = new Set<string>();
++  for (const appointment of appointments) {
++    if (appointment.isBooked && appointment.clashesWith(period)) {
++      busy.add(appointment.technicianId);
++    }
+   }
++  return busy;
+ }
+diff --git a/test/performance/find-available-technicians.perf.test.ts b/test/performance/find-available-technicians.perf.test.ts
+new file mode 100644
+index 0000000..38207e8
+--- /dev/null
++++ b/test/performance/find-available-technicians.perf.test.ts
+@@ -0,0 +1,95 @@
++import { Appointment } from '../../src/modules/scheduling/domain/appointment.js';
++import { FindAvailableTechnicians } from '../../src/modules/scheduling/application/use-cases/find-available-technicians.js';
++import { InMemoryAppointmentRepository } from '../../src/modules/scheduling/infrastructure/persistence/in-memory-appointment.repository.js';
++import { InMemoryTechnicianRepository } from '../../src/modules/scheduling/infrastructure/persistence/in-memory-technician.repository.js';
++import { DateRange } from '../../src/shared/kernel/date-range.js';
++import { aTechnician, weekdayShifts } from '../support/builders/scheduling.js';
++
++const TECH_COUNT = 300;
++const APPT_COUNT = 3_000;
++const WARMUP_REQUESTS = 5;
++const MEASURED_REQUESTS = 20;
++const MEDIAN_LIMIT_MS = 50;
++
++/** Returns the 20 working days (Mon–Fri) starting from Mon 2026-12-07. */
++function workingDays(): Date[] {
++  const days: Date[] = [];
++  // 2026-12-07 is a Monday
++  const start = new Date('2026-12-07T00:00:00Z');
++  for (let week = 0; week < 4; week++) {
++    for (let d = 0; d < 5; d++) {
++      days.push(new Date(start.getTime() + (week * 7 + d) * 86_400_000));
++    }
++  }
++  return days;
++}
++
++/** Two-hour slots within a working day's 07:00–17:00 window (5 slots per day). */
++function slotsForDay(day: Date): Array<{ start: string; end: string }> {
++  return [7, 9, 11, 13, 15].map((hour) => ({
++    start: new Date(day.getTime() + hour * 3_600_000).toISOString(),
++    end: new Date(day.getTime() + (hour + 2) * 3_600_000).toISOString(),
++  }));
++}
++
++async function buildDataSet() {
++  const technicianRepo = new InMemoryTechnicianRepository();
++  const appointmentRepo = new InMemoryAppointmentRepository();
++
++  const shifts = weekdayShifts('07:00', '17:00');
++  for (let i = 1; i <= TECH_COUNT; i++) {
++    await technicianRepo.save(aTechnician(`t-${i}`, { skills: ['general'] }, shifts));
++  }
++
++  const days = workingDays();
++  const allSlots = days.flatMap(slotsForDay); // 100 slots
++  const bookedAt = new Date('2026-12-01T00:00:00Z');
++
++  for (let i = 0; i < APPT_COUNT; i++) {
++    const technicianId = `t-${(i % TECH_COUNT) + 1}`;
++    const slot = allSlots[i % allSlots.length];
++    const period = DateRange.create(new Date(slot.start), new Date(slot.end));
++    if (!period.ok) throw new Error(`Bad period: ${slot.start}–${slot.end}`);
++    const appt = Appointment.book(
++      `a-${i + 1}`,
++      { technicianId, workOrderRef: `WO-${String(i + 1).padStart(6, '0')}`, customerId: 'c-perf', period: period.value },
++      bookedAt,
++    );
++    if (!appt.ok) throw new Error(`Failed to book appointment ${i}: ${appt.error.message}`);
++    await appointmentRepo.save(appt.value);
++  }
++
++  return { technicianRepo, appointmentRepo, allSlots };
++}
++
++describe('FindAvailableTechnicians performance', () => {
++  it(
++    `median of ${MEASURED_REQUESTS} requests is under ${MEDIAN_LIMIT_MS} ms with ${TECH_COUNT} technicians and ${APPT_COUNT} appointments`,
++    async () => {
++      const { technicianRepo, appointmentRepo, allSlots } = await buildDataSet();
++      const useCase = new FindAvailableTechnicians(technicianRepo, appointmentRepo);
++
++      // Use 25 distinct slots spread evenly across the 100 available slots
++      const querySlots = Array.from({ length: WARMUP_REQUESTS + MEASURED_REQUESTS }, (_, i) => allSlots[i * 4]);
++
++      for (let i = 0; i < WARMUP_REQUESTS; i++) {
++        const slot = querySlots[i];
++        await useCase.execute({ skill: 'general', start: slot.start, end: slot.end });
++      }
++
++      const times: number[] = [];
++      for (let i = 0; i < MEASURED_REQUESTS; i++) {
++        const slot = querySlots[WARMUP_REQUESTS + i];
++        const t0 = performance.now();
++        await useCase.execute({ skill: 'general', start: slot.start, end: slot.end });
++        times.push(performance.now() - t0);
++      }
++
++      times.sort((a, b) => a - b);
++      const median = (times[9] + times[10]) / 2;
++
++      expect(median).toBeLessThan(MEDIAN_LIMIT_MS);
++    },
++    30_000,
++  );
++});

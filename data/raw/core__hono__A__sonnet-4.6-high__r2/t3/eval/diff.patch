@@ -1,0 +1,256 @@
+diff --git a/src/middleware/conninfo-cache.ts b/src/middleware/conninfo-cache.ts
+new file mode 100644
+index 0000000..89844ea
+--- /dev/null
++++ b/src/middleware/conninfo-cache.ts
+@@ -0,0 +1,30 @@
++import type { Context } from '../context'
++import type { ConnInfo, GetConnInfo } from '../helper/conninfo'
++
++type ConnInfoFn = GetConnInfo | ((c: Context) => string)
++
++// Per-request cache: Context → (fn → raw result). GC'd with the Context.
++const contextCache = new WeakMap<object, Map<ConnInfoFn, ConnInfo | string>>()
++
++/**
++ * Call `fn(c)` and return its result, caching it on the Context so that
++ * multiple middlewares sharing the same `getConnInfo` function only invoke it
++ * once per request.
++ */
++export const cachedCallConnInfo = (c: Context, fn: ConnInfoFn): ConnInfo | string => {
++  // Guard: WeakMap requires an object key; fall back to direct call for non-objects.
++  if (c == null || typeof c !== 'object') {
++    return (fn as (c: Context) => ConnInfo | string)(c)
++  }
++  let fnMap = contextCache.get(c)
++  if (!fnMap) {
++    fnMap = new Map()
++    contextCache.set(c, fnMap)
++  }
++  if (fnMap.has(fn)) {
++    return fnMap.get(fn) as ConnInfo | string
++  }
++  const result = (fn as (c: Context) => ConnInfo | string)(c)
++  fnMap.set(fn, result)
++  return result
++}
+diff --git a/src/middleware/ip-restriction/index.ts b/src/middleware/ip-restriction/index.ts
+index 37a9115..1b2e0dc 100644
+--- a/src/middleware/ip-restriction/index.ts
++++ b/src/middleware/ip-restriction/index.ts
+@@ -16,6 +16,7 @@ import {
+   isIPv4MappedIPv6,
+   INVALID_IP_ADDRESS_ERROR_CODE,
+ } from '../../utils/ipaddr'
++import { cachedCallConnInfo } from '../conninfo-cache'
+ 
+ /**
+  * Function to get IP Address
+@@ -236,7 +237,7 @@ export const ipRestriction = (
+     })
+ 
+   return async function ipRestriction(c, next) {
+-    const connInfo = getIP(c)
++    const connInfo = cachedCallConnInfo(c, getIP)
+     const addr = typeof connInfo === 'string' ? connInfo : connInfo.remote.address
+     if (!addr) {
+       throw blockError(c)
+diff --git a/src/middleware/rate-limiter/index.test.ts b/src/middleware/rate-limiter/index.test.ts
+index 079541f..4c083a4 100644
+--- a/src/middleware/rate-limiter/index.test.ts
++++ b/src/middleware/rate-limiter/index.test.ts
+@@ -376,6 +376,136 @@ describe('rateLimiter – getConnInfo and allowList (HONO-202)', () => {
+     })
+   })
+ 
++  describe('canonical IP key – HONO-203', () => {
++    it('IPv4-mapped IPv6 and plain IPv4 share one counter', async () => {
++      const app = makeApp()
++      // Use up all 3 slots from the mapped form
++      await app.request('/api/test', req('::ffff:198.51.100.4'))
++      await app.request('/api/test', req('::ffff:198.51.100.4'))
++      await app.request('/api/test', req('::ffff:198.51.100.4'))
++      // The plain IPv4 should see the same exhausted counter
++      expect((await app.request('/api/test', req('198.51.100.4'))).status).toBe(429)
++    })
++
++    it('plain IPv4 and IPv4-mapped IPv6 share one counter (reverse order)', async () => {
++      const app = makeApp()
++      await app.request('/api/test', req('203.0.113.7'))
++      await app.request('/api/test', req('203.0.113.7'))
++      await app.request('/api/test', req('203.0.113.7'))
++      expect((await app.request('/api/test', req('::ffff:203.0.113.7'))).status).toBe(429)
++    })
++
++    it('IPv6 addresses differing only in case share one counter', async () => {
++      const app = makeApp()
++      await app.request('/api/test', req('2001:DB8::1'))
++      await app.request('/api/test', req('2001:DB8::1'))
++      await app.request('/api/test', req('2001:DB8::1'))
++      // lowercase form hits the same counter
++      expect((await app.request('/api/test', req('2001:db8::1'))).status).toBe(429)
++    })
++
++    it('IPv6 addresses differing only in leading-zeros/compression share one counter', async () => {
++      const app = makeApp()
++      await app.request('/api/test', req('2001:db8::1'))
++      await app.request('/api/test', req('2001:db8::1'))
++      await app.request('/api/test', req('2001:db8::1'))
++      // fully-expanded form hits the same counter
++      expect((await app.request('/api/test', req('2001:0db8:0:0:0:0:0:1'))).status).toBe(429)
++    })
++
++    it('different addresses still have separate counters', async () => {
++      const app = makeApp()
++      for (let i = 0; i < 3; i++) {
++        await app.request('/api/test', req('198.51.100.4'))
++      }
++      // Different address: own counter, not exhausted
++      expect((await app.request('/api/test', req('198.51.100.5'))).status).toBe(200)
++    })
++
++    it('keyGenerator keys are not normalized', async () => {
++      // With keyGenerator, '1.2.3.4' and '::ffff:1.2.3.4' are separate keys
++      const app = new Hono()
++      app.use(
++        '/api/*',
++        rateLimiter({
++          limit: 3,
++          windowMs: 60_000,
++          getConnInfo: connInfoFromHeader,
++          keyGenerator: (c) => c.req.header('x-real-ip') ?? '0',
++        })
++      )
++      app.get('/api/test', (c) => c.text('ok'))
++
++      for (let i = 0; i < 3; i++) {
++        await app.request('/api/test', req('1.2.3.4'))
++      }
++      // '::ffff:1.2.3.4' is a different key from '1.2.3.4' via keyGenerator
++      expect((await app.request('/api/test', req('::ffff:1.2.3.4'))).status).toBe(200)
++    })
++  })
++
++  describe('getConnInfo called at most once per request – HONO-203', () => {
++    it('single rateLimiter calls getConnInfo exactly once', async () => {
++      let calls = 0
++      const trackingConnInfo = (c: { req: { header: (k: string) => string | undefined } }): ConnInfo => {
++        calls++
++        const addr = c.req.header('x-real-ip') ?? '127.0.0.1'
++        return { remote: { address: addr, addressType: addr.includes(':') ? 'IPv6' : 'IPv4' } }
++      }
++      const app = new Hono()
++      app.use('/api/*', rateLimiter({ limit: 3, windowMs: 60_000, getConnInfo: trackingConnInfo }))
++      app.get('/api/test', (c) => c.text('ok'))
++
++      calls = 0
++      await app.request('/api/test', req('1.1.1.1'))
++      expect(calls).toBe(1)
++    })
++
++    it('one ipRestriction + two rateLimiters sharing getConnInfo call it exactly once', async () => {
++      let calls = 0
++      const trackingConnInfo = (c: { req: { header: (k: string) => string | undefined } }): ConnInfo => {
++        calls++
++        const addr = c.req.header('x-real-ip') ?? '127.0.0.1'
++        return { remote: { address: addr, addressType: addr.includes(':') ? 'IPv6' : 'IPv4' } }
++      }
++
++      const { ipRestriction } = await import('../ip-restriction')
++
++      const app = new Hono()
++      app.use('/api/*', ipRestriction(trackingConnInfo, {}))
++      app.use('/api/*', rateLimiter({ limit: 10, windowMs: 60_000, getConnInfo: trackingConnInfo }))
++      app.use('/api/*', rateLimiter({ limit: 5, windowMs: 60_000, getConnInfo: trackingConnInfo }))
++      app.get('/api/test', (c) => c.text('ok'))
++
++      calls = 0
++      await app.request('/api/test', req('2.2.2.2'))
++      expect(calls).toBe(1)
++    })
++
++    it('two different getConnInfo functions are each called once', async () => {
++      let calls1 = 0
++      let calls2 = 0
++      const fn1 = (c: { req: { header: (k: string) => string | undefined } }): ConnInfo => {
++        calls1++
++        return { remote: { address: c.req.header('x-real-ip') ?? '127.0.0.1', addressType: 'IPv4' } }
++      }
++      const fn2 = (c: { req: { header: (k: string) => string | undefined } }): ConnInfo => {
++        calls2++
++        return { remote: { address: c.req.header('x-real-ip') ?? '127.0.0.1', addressType: 'IPv4' } }
++      }
++      const app = new Hono()
++      app.use('/api/*', rateLimiter({ limit: 10, windowMs: 60_000, getConnInfo: fn1 }))
++      app.use('/api/*', rateLimiter({ limit: 10, windowMs: 60_000, getConnInfo: fn2 }))
++      app.get('/api/test', (c) => c.text('ok'))
++
++      calls1 = 0
++      calls2 = 0
++      await app.request('/api/test', req('3.3.3.3'))
++      expect(calls1).toBe(1)
++      expect(calls2).toBe(1)
++    })
++  })
++
+   describe('option validation errors', () => {
+     it('throws when neither keyGenerator nor getConnInfo is given', () => {
+       expect(() => rateLimiter({ limit: 10, windowMs: 1000 })).toThrow(TypeError)
+diff --git a/src/middleware/rate-limiter/index.ts b/src/middleware/rate-limiter/index.ts
+index 0f15f03..227cf5a 100644
+--- a/src/middleware/rate-limiter/index.ts
++++ b/src/middleware/rate-limiter/index.ts
+@@ -6,6 +6,14 @@
+ import type { Context } from '../../context'
+ import type { AddressType, ConnInfo, GetConnInfo } from '../../helper/conninfo'
+ import type { MiddlewareHandler } from '../../types'
++import { cachedCallConnInfo } from '../conninfo-cache'
++import {
++  convertIPv4BinaryToString,
++  convertIPv4MappedIPv6ToIPv4,
++  convertIPv6BinaryToString,
++  convertIPv6ToBinary,
++  isIPv4MappedIPv6,
++} from '../../utils/ipaddr'
+ 
+ export interface RateLimitStore {
+   increment(
+@@ -302,11 +310,26 @@ function compileAllowEntry(entry: AllowListEntry): CompiledMatcher {
+   throw new TypeError(`Invalid rule: ${entry}`)
+ }
+ 
++function normalizeIPKey(addr: string, type: AddressType): string {
++  if (type !== 'IPv6') {
++    return addr
++  }
++  try {
++    const binary = convertIPv6ToBinary(addr)
++    if (isIPv4MappedIPv6(binary)) {
++      return convertIPv4BinaryToString(convertIPv4MappedIPv6ToIPv4(binary))
++    }
++    return convertIPv6BinaryToString(binary)
++  } catch {
++    return addr
++  }
++}
++
+ function getClientInfo(
+   fn: GetConnInfo | ((c: Context) => string),
+   c: Context
+ ): { addr: string; type: AddressType } {
+-  const result = (fn as (c: Context) => ConnInfo | string)(c)
++  const result = cachedCallConnInfo(c, fn)
+   if (typeof result === 'string') {
+     const type: AddressType = result.includes(':') ? 'IPv6' : 'IPv4'
+     return { addr: result, type }
+@@ -350,7 +373,9 @@ export const rateLimiter = (options: RateLimiterOptions): MiddlewareHandler => {
+       }
+     }
+ 
+-    const key = keyGenerator ? await keyGenerator(c) : clientInfo!.addr
++    const key = keyGenerator
++      ? await keyGenerator(c)
++      : normalizeIPKey(clientInfo!.addr, clientInfo!.type)
+ 
+     const { count, resetAt } = await store.increment(key, windowMs)
+     const remaining = Math.max(0, limit - count)

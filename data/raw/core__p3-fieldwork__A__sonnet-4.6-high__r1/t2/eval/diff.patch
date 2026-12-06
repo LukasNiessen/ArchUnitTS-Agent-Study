@@ -1,0 +1,335 @@
+diff --git a/src/modules/billing/application/dto/estimate.dto.ts b/src/modules/billing/application/dto/estimate.dto.ts
+new file mode 100644
+index 0000000..776aa90
+--- /dev/null
++++ b/src/modules/billing/application/dto/estimate.dto.ts
+@@ -0,0 +1,11 @@
++import type { MoneyDto } from '../../../../shared/kernel/money.js';
++
++export interface WorkOrderEstimateDto {
++  readonly workOrderId: string;
++  readonly labor: MoneyDto;
++  readonly parts: MoneyDto;
++  readonly subtotal: MoneyDto;
++  readonly discount: MoneyDto;
++  readonly tax: MoneyDto;
++  readonly total: MoneyDto;
++}
+diff --git a/src/modules/billing/application/use-cases/estimate-work-order.ts b/src/modules/billing/application/use-cases/estimate-work-order.ts
+new file mode 100644
+index 0000000..f9427c0
+--- /dev/null
++++ b/src/modules/billing/application/use-cases/estimate-work-order.ts
+@@ -0,0 +1,94 @@
++import type { EntityId } from '../../../../shared/kernel/ids.js';
++import { Money } from '../../../../shared/kernel/money.js';
++import { err, ok, type Result } from '../../../../shared/kernel/result.js';
++import type { CustomersApi } from '../../../customers/index.js';
++import type { InventoryApi } from '../../../inventory/index.js';
++import type { WorkOrdersApi } from '../../../workorders/index.js';
++import { cancelledWorkOrder, partPriceNotFound } from '../../domain/invoice-errors.js';
++import { priceInvoice, type BillablePart, type BillableWork } from '../../domain/invoice-pricing.js';
++import type { WorkOrderEstimateDto } from '../dto/estimate.dto.js';
++
++export interface EstimateWorkOrderInput {
++  readonly workOrderId: EntityId;
++}
++
++/**
++ * Prices the labor logged so far and the reserved or consumed parts of a work order,
++ * using the same rules as an invoice. Works for any non-cancelled status.
++ */
++export class EstimateWorkOrder {
++  constructor(
++    private readonly workOrders: WorkOrdersApi,
++    private readonly customers: CustomersApi,
++    private readonly inventory: InventoryApi,
++  ) {}
++
++  async execute(input: EstimateWorkOrderInput): Promise<Result<WorkOrderEstimateDto>> {
++    const workOrderResult = await this.workOrders.getWorkOrder(input.workOrderId);
++    if (!workOrderResult.ok) {
++      return workOrderResult;
++    }
++    const workOrder = workOrderResult.value;
++
++    if (workOrder.status === 'cancelled') {
++      return err(cancelledWorkOrder(workOrder.id));
++    }
++
++    const customerResult = await this.customers.getCustomer(workOrder.customerId);
++    if (!customerResult.ok) {
++      return customerResult;
++    }
++
++    const relevantUsages = workOrder.partUsages.filter(
++      (u) => u.status === 'reserved' || u.status === 'consumed',
++    );
++
++    const billableParts: BillablePart[] = [];
++    if (relevantUsages.length > 0) {
++      const skus = [...new Set(relevantUsages.map((u) => u.sku))];
++      const pricesResult = await this.inventory.getPartPrices(skus);
++      if (!pricesResult.ok) {
++        return pricesResult;
++      }
++      const priceBySku = new Map(pricesResult.value.map((p) => [p.sku, p]));
++      for (const usage of relevantUsages) {
++        const price = priceBySku.get(usage.sku);
++        if (!price) {
++          return err(partPriceNotFound(usage.sku));
++        }
++        billableParts.push({
++          sku: usage.sku,
++          name: price.name,
++          qty: usage.qty,
++          unitPrice: Money.fromDto(price.unitPrice),
++        });
++      }
++    }
++
++    const work: BillableWork = {
++      skill: workOrder.requiredSkill,
++      customerTier: customerResult.value.tier,
++      labor: workOrder.laborEntries.map((e) => ({ minutes: e.minutes, description: e.description })),
++      parts: billableParts,
++    };
++
++    const pricing = priceInvoice(work);
++    if (!pricing.ok) {
++      return pricing;
++    }
++
++    const { lines, subtotal, discount, tax, total } = pricing.value;
++    const labor = Money.sum(lines.filter((l) => l.kind === 'labor').map((l) => l.amount));
++    const parts = Money.sum(lines.filter((l) => l.kind === 'part').map((l) => l.amount));
++
++    return ok({
++      workOrderId: workOrder.id,
++      labor: labor.toDto(),
++      parts: parts.toDto(),
++      subtotal: subtotal.toDto(),
++      discount: discount.toDto(),
++      tax: tax.toDto(),
++      total: total.toDto(),
++    });
++  }
++}
+diff --git a/src/modules/billing/billing.module.ts b/src/modules/billing/billing.module.ts
+index 7775e74..165174b 100644
+--- a/src/modules/billing/billing.module.ts
++++ b/src/modules/billing/billing.module.ts
+@@ -7,6 +7,7 @@ import type { InventoryApi } from '../inventory/index.js';
+ import type { WorkOrderCompletedEvent, WorkOrdersApi } from '../workorders/index.js';
+ import { BillingFacade, type BillingApi } from './application/billing-api.js';
+ import { DraftInvoiceForWorkOrder } from './application/use-cases/draft-invoice-for-work-order.js';
++import { EstimateWorkOrder } from './application/use-cases/estimate-work-order.js';
+ import { GetCustomerBalance } from './application/use-cases/get-customer-balance.js';
+ import { GetInvoice } from './application/use-cases/get-invoice.js';
+ import { GetInvoiceForWorkOrder } from './application/use-cases/get-invoice-for-work-order.js';
+@@ -52,6 +53,7 @@ export function createBillingModule(deps: BillingModuleDeps): BillingModule {
+       idGenerator,
+       clock,
+     ),
++    estimateWorkOrder: new EstimateWorkOrder(workOrders, customers, inventory),
+     issueInvoice: new IssueInvoice(invoices, clock, eventBus),
+     recordPayment: new RecordPayment(invoices, idGenerator, clock, eventBus),
+     voidInvoice: new VoidInvoice(invoices, clock),
+diff --git a/src/modules/billing/domain/invoice-errors.ts b/src/modules/billing/domain/invoice-errors.ts
+index 1ada36c..5c4b477 100644
+--- a/src/modules/billing/domain/invoice-errors.ts
++++ b/src/modules/billing/domain/invoice-errors.ts
+@@ -62,3 +62,10 @@ export function invoiceHasPayments(invoiceId: EntityId, amountPaid: Money): Doma
+     { invoiceId, amountPaid: amountPaid.toDto() },
+   );
+ }
++
++export function cancelledWorkOrder(workOrderId: EntityId): DomainError {
++  return DomainError.invalidState(
++    `Work order ${workOrderId} is cancelled; estimates are not available for cancelled work orders`,
++    { workOrderId, status: 'cancelled' },
++  );
++}
+diff --git a/src/modules/billing/infrastructure/http/billing.routes.ts b/src/modules/billing/infrastructure/http/billing.routes.ts
+index 7860fdd..2606673 100644
+--- a/src/modules/billing/infrastructure/http/billing.routes.ts
++++ b/src/modules/billing/infrastructure/http/billing.routes.ts
+@@ -3,6 +3,7 @@ import type { FastifyPluginAsync } from 'fastify';
+ import { sendError, sendResult } from '../../../../shared/infrastructure/http/error-handler.js';
+ import { parseBody, parseParams, parseQuery } from '../../../../shared/infrastructure/http/validation.js';
+ import type { DraftInvoiceForWorkOrder } from '../../application/use-cases/draft-invoice-for-work-order.js';
++import type { EstimateWorkOrder } from '../../application/use-cases/estimate-work-order.js';
+ import type { GetCustomerBalance } from '../../application/use-cases/get-customer-balance.js';
+ import type { GetInvoice } from '../../application/use-cases/get-invoice.js';
+ import type { IssueInvoice } from '../../application/use-cases/issue-invoice.js';
+@@ -15,10 +16,12 @@ import {
+   invoiceParamsSchema,
+   listInvoicesQuerySchema,
+   recordPaymentBodySchema,
++  workOrderParamsSchema,
+ } from './billing.schemas.js';
+ 
+ export interface BillingUseCases {
+   readonly draftInvoiceForWorkOrder: DraftInvoiceForWorkOrder;
++  readonly estimateWorkOrder: EstimateWorkOrder;
+   readonly issueInvoice: IssueInvoice;
+   readonly recordPayment: RecordPayment;
+   readonly voidInvoice: VoidInvoice;
+@@ -80,4 +83,10 @@ export const billingRoutes: FastifyPluginAsync<BillingRoutesOptions> = async (ap
+     const result = await useCases.getCustomerBalance.execute({ customerId: id });
+     return sendResult(reply, result);
+   });
++
++  app.get('/work-orders/:id/estimate', async (request, reply) => {
++    const { id } = parseParams(workOrderParamsSchema, request);
++    const result = await useCases.estimateWorkOrder.execute({ workOrderId: id });
++    return sendResult(reply, result);
++  });
+ };
+diff --git a/src/modules/billing/infrastructure/http/billing.schemas.ts b/src/modules/billing/infrastructure/http/billing.schemas.ts
+index 247649b..ee7a7b5 100644
+--- a/src/modules/billing/infrastructure/http/billing.schemas.ts
++++ b/src/modules/billing/infrastructure/http/billing.schemas.ts
+@@ -21,6 +21,10 @@ export const customerParamsSchema = z.object({
+   id: z.string().min(1),
+ });
+ 
++export const workOrderParamsSchema = z.object({
++  id: z.string().min(1),
++});
++
+ export const listInvoicesQuerySchema = paginationQuerySchema.extend({
+   status: invoiceStatusSchema.optional(),
+   customerId: z.string().min(1).optional(),
+diff --git a/test/unit/billing/use-cases/estimate-work-order.test.ts b/test/unit/billing/use-cases/estimate-work-order.test.ts
+new file mode 100644
+index 0000000..2433d4b
+--- /dev/null
++++ b/test/unit/billing/use-cases/estimate-work-order.test.ts
+@@ -0,0 +1,126 @@
++import { EstimateWorkOrder } from '../../../../src/modules/billing/application/use-cases/estimate-work-order.js';
++import { billingCollaborators, aCompletedWorkOrder, WORK_DONE_AT } from '../../../support/builders/billing.js';
++import { aPart, eur } from '../../../support/builders/inventory.js';
++import { aWorkOrderInProgress } from '../../../support/builders/workorders.js';
++import { expectErr, expectOk } from '../../../support/result.js';
++import { createTestContext } from '../../../support/test-context.js';
++
++async function setup() {
++  const context = createTestContext(WORK_DONE_AT);
++  const collaborators = await billingCollaborators(context);
++  const { workOrders, customers, inventory } = collaborators;
++  const estimate = new EstimateWorkOrder(workOrders, customers, inventory);
++  return { ...context, ...collaborators, estimate };
++}
++
++describe('EstimateWorkOrder', () => {
++  it('estimates a completed work order: standard customer, electrical, 50 min + 2 parts at 12.50 EUR', async () => {
++    const { estimate, workOrderStore } = await setup();
++    await workOrderStore.save(aCompletedWorkOrder('wo-1'));
++
++    const result = expectOk(await estimate.execute({ workOrderId: 'wo-1' }));
++
++    expect(result).toEqual({
++      workOrderId: 'wo-1',
++      labor: eur(9500),
++      parts: eur(2500),
++      subtotal: eur(12000),
++      discount: eur(0),
++      tax: eur(2280),
++      total: eur(14280),
++    });
++  });
++
++  it('applies the premium customer discount on labor', async () => {
++    // premium customer c-2: 50 + 20 minutes of electrical work, 2 parts at 12.50 EUR
++    const { estimate, workOrderStore } = await setup();
++    await workOrderStore.save(
++      aCompletedWorkOrder('wo-2', { number: 'WO-000002', customerId: 'c-2', laborMinutes: [50, 20] }),
++    );
++
++    const result = expectOk(await estimate.execute({ workOrderId: 'wo-2' }));
++
++    expect(result).toMatchObject({
++      workOrderId: 'wo-2',
++      labor: eur(14250),
++      parts: eur(2500),
++      subtotal: eur(16750),
++      discount: eur(1425),
++      tax: eur(2912),
++      total: eur(18237),
++    });
++  });
++
++  it('estimates a work order in progress: counts reserved parts, not released ones', async () => {
++    const { estimate, workOrderStore } = await setup();
++    // aWorkOrderInProgress has no labor or parts by default
++    let wo = aWorkOrderInProgress('wo-3', { number: 'WO-000003' });
++    // Add a reserved part
++    wo = expectOk(wo.addPart('wo-3-u-1', { sku: 'FLT-200', locationId: 'van-1', qty: 2, reservationId: 'r-1' }));
++    // Add and release another part (should not count)
++    wo = expectOk(wo.addPart('wo-3-u-2', { sku: 'CBL-15', locationId: 'van-1', qty: 3, reservationId: 'r-2' }));
++    wo = expectOk(wo.releasePart('wo-3-u-2'));
++    await workOrderStore.save(wo);
++
++    const result = expectOk(await estimate.execute({ workOrderId: 'wo-3' }));
++
++    // No labor logged, so labor = 0. 2 × FLT-200 at 12.50 EUR = 25.00 EUR parts.
++    expect(result).toMatchObject({
++      labor: eur(0),
++      parts: eur(2500),
++      subtotal: eur(2500),
++      discount: eur(0),
++      tax: eur(475),
++      total: eur(2975),
++    });
++  });
++
++  it('estimates at current part prices', async () => {
++    const { estimate, workOrderStore, parts } = await setup();
++    await workOrderStore.save(aCompletedWorkOrder('wo-1'));
++    await parts.save(aPart({ sku: 'FLT-200', name: 'Air filter 200 mm', unitPrice: eur(1500) }));
++
++    const result = expectOk(await estimate.execute({ workOrderId: 'wo-1' }));
++
++    expect(result.parts).toEqual(eur(3000));
++  });
++
++  it('returns 404 for an unknown work order', async () => {
++    const { estimate } = await setup();
++
++    const error = expectErr(await estimate.execute({ workOrderId: 'missing' }));
++
++    expect(error.code).toBe('NOT_FOUND');
++  });
++
++  it('returns 422 INVALID_STATE for a cancelled work order', async () => {
++    const { estimate, workOrderStore } = await setup();
++    // A completed work order base, then cancel it
++    let wo = aWorkOrderInProgress('wo-cancel', { number: 'WO-000099' });
++    wo = expectOk(wo.cancel(new Date(WORK_DONE_AT)));
++    await workOrderStore.save(wo);
++
++    const error = expectErr(await estimate.execute({ workOrderId: 'wo-cancel' }));
++
++    expect(error.code).toBe('INVALID_STATE');
++    expect(error.details).toMatchObject({ workOrderId: 'wo-cancel', status: 'cancelled' });
++  });
++
++  it('for a completed work order, estimate agrees with draft invoice amounts', async () => {
++    // The invoice test for a premium customer gives: subtotal 16750, discount 1425, tax 2912, total 18237.
++    // The estimate should return the same values.
++    const { estimate, workOrderStore } = await setup();
++    await workOrderStore.save(
++      aCompletedWorkOrder('wo-2', { number: 'WO-000002', customerId: 'c-2', laborMinutes: [50, 20] }),
++    );
++
++    const result = expectOk(await estimate.execute({ workOrderId: 'wo-2' }));
++
++    expect(result).toMatchObject({
++      subtotal: eur(16750),
++      discount: eur(1425),
++      tax: eur(2912),
++      total: eur(18237),
++    });
++  });
++});

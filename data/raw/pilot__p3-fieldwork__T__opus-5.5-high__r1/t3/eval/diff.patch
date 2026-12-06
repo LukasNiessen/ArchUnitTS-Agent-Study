@@ -1,0 +1,289 @@
+diff --git a/src/modules/scheduling/application/ports/appointment-repository.ts b/src/modules/scheduling/application/ports/appointment-repository.ts
+index 4e7fb43..68a6d9f 100644
+--- a/src/modules/scheduling/application/ports/appointment-repository.ts
++++ b/src/modules/scheduling/application/ports/appointment-repository.ts
+@@ -1,3 +1,4 @@
++import type { DateRange } from '../../../../shared/kernel/date-range.js';
+ import type { EntityId } from '../../../../shared/kernel/ids.js';
+ import type { Appointment } from '../../domain/appointment.js';
+ 
+@@ -5,5 +6,7 @@ export interface AppointmentRepository {
+   findById(id: EntityId): Promise<Appointment | undefined>;
+   /** Every appointment, booked or cancelled, in the order they were booked. */
+   findAll(): Promise<Appointment[]>;
++  /** The booked (not cancelled) appointments of all technicians that clash with `period`, in the order they were booked. */
++  findBookedClashingWith(period: DateRange): Promise<Appointment[]>;
+   save(appointment: Appointment): Promise<void>;
+ }
+diff --git a/src/modules/scheduling/application/use-cases/book-appointment.ts b/src/modules/scheduling/application/use-cases/book-appointment.ts
+index b59f8e5..ae1ccbb 100644
+--- a/src/modules/scheduling/application/use-cases/book-appointment.ts
++++ b/src/modules/scheduling/application/use-cases/book-appointment.ts
+@@ -88,7 +88,7 @@ export class BookAppointment {
+   }
+ 
+   private async findClashingAppointment(technicianId: EntityId, period: DateRange): Promise<Appointment | undefined> {
+-    const appointments = await this.appointments.findAll();
+-    return findClash(appointments, technicianId, period);
++    const clashing = await this.appointments.findBookedClashingWith(period);
++    return findClash(clashing, technicianId, period);
+   }
+ }
+diff --git a/src/modules/scheduling/application/use-cases/find-available-technicians.ts b/src/modules/scheduling/application/use-cases/find-available-technicians.ts
+index d10ec87..e8f9a60 100644
+--- a/src/modules/scheduling/application/use-cases/find-available-technicians.ts
++++ b/src/modules/scheduling/application/use-cases/find-available-technicians.ts
+@@ -1,10 +1,6 @@
+-import type { DateRange } from '../../../../shared/kernel/date-range.js';
+-import type { EntityId } from '../../../../shared/kernel/ids.js';
+ import { ok, type Result } from '../../../../shared/kernel/result.js';
+-import { findClash } from '../../domain/appointment.js';
+ import { parsePeriod } from '../../domain/period.js';
+ import type { Skill } from '../../domain/skill.js';
+-import type { Technician } from '../../domain/technician.js';
+ import type { TechnicianDto } from '../dto/technician.dto.js';
+ import { toTechnicianDto } from '../dto/technician.mapper.js';
+ import type { AppointmentRepository } from '../ports/appointment-repository.js';
+@@ -37,18 +33,13 @@ export class FindAvailableTechnicians {
+ 
+     const technicians = await this.technicians.findAll({ skill: input.skill, active: true });
+     const candidates = technicians.filter((technician) => technician.checkCanTake(input.skill, period.value).ok);
+-
+-    const available: Technician[] = [];
+-    for (const technician of candidates) {
+-      if (!(await this.hasClash(technician.id, period.value))) {
+-        available.push(technician);
+-      }
++    if (candidates.length === 0) {
++      return ok([]);
+     }
+-    return ok(available.map(toTechnicianDto));
+-  }
+ 
+-  private async hasClash(technicianId: EntityId, period: DateRange): Promise<boolean> {
+-    const appointments = await this.appointments.findAll();
+-    return findClash(appointments, technicianId, period) !== undefined;
++    // One query for the whole board instead of one per candidate.
++    const clashing = await this.appointments.findBookedClashingWith(period.value);
++    const busy = new Set(clashing.map((appointment) => appointment.technicianId));
++    return ok(candidates.filter((technician) => !busy.has(technician.id)).map(toTechnicianDto));
+   }
+ }
+diff --git a/src/modules/scheduling/infrastructure/persistence/in-memory-appointment.repository.ts b/src/modules/scheduling/infrastructure/persistence/in-memory-appointment.repository.ts
+index cc4e5ff..5c711a7 100644
+--- a/src/modules/scheduling/infrastructure/persistence/in-memory-appointment.repository.ts
++++ b/src/modules/scheduling/infrastructure/persistence/in-memory-appointment.repository.ts
+@@ -1,4 +1,5 @@
+ import { InMemoryStore } from '../../../../shared/infrastructure/persistence/in-memory-store.js';
++import type { DateRange } from '../../../../shared/kernel/date-range.js';
+ import type { EntityId } from '../../../../shared/kernel/ids.js';
+ import type { AppointmentRepository } from '../../application/ports/appointment-repository.js';
+ import type { Appointment } from '../../domain/appointment.js';
+@@ -14,6 +15,11 @@ export class InMemoryAppointmentRepository implements AppointmentRepository {
+     return this.appointments.filter();
+   }
+ 
++  async findBookedClashingWith(period: DateRange): Promise<Appointment[]> {
++    // The store only copies the appointments that match, so this stays cheap with many bookings.
++    return this.appointments.filter((appointment) => appointment.isBooked && appointment.clashesWith(period));
++  }
++
+   async save(appointment: Appointment): Promise<void> {
+     this.appointments.set(appointment.id, appointment);
+   }
+diff --git a/test/integration/dispatch-board-performance.test.ts b/test/integration/dispatch-board-performance.test.ts
+new file mode 100644
+index 0000000..71ed0c8
+--- /dev/null
++++ b/test/integration/dispatch-board-performance.test.ts
+@@ -0,0 +1,98 @@
++import type { FastifyInstance } from 'fastify';
++
++import type { TechnicianDto } from '../../src/modules/scheduling/index.js';
++import { addDays, addMinutes } from '../../src/shared/kernel/date-range.js';
++import { createCustomer } from '../support/http/customers.js';
++import { bookAppointment, createTechnician, setAvailability } from '../support/http/scheduling.js';
++import { buildTestApp } from '../support/test-app.js';
++
++const TECHNICIANS = 300;
++const APPOINTMENTS = 3_000;
++const WARM_UP_LOOKUPS = 5;
++const MEASURED_LOOKUPS = 20;
++const MEDIAN_BUDGET_MS = 50;
++
++/** Monday, 9 March 2026, 00:00 UTC: the first day of the four-week planning horizon. */
++const HORIZON_START = new Date('2026-03-09T00:00:00Z');
++const WORKING_DAYS = 20;
++/** Two-hour slots that fit into a 07:00–17:00 shift: 07:00, 08:00, …, 15:00. */
++const SLOT_STARTS_IN_MINUTES = Array.from({ length: 9 }, (_, index) => (7 + index) * 60);
++
++/** The start of the `index`-th working day of the horizon, skipping weekends. */
++function workingDay(index: number): Date {
++  const week = Math.floor(index / 5);
++  return addDays(HORIZON_START, week * 7 + (index % 5));
++}
++
++function slot(day: number, startInMinutes: number): { start: string; end: string } {
++  const start = addMinutes(workingDay(day), startInMinutes);
++  return { start: start.toISOString(), end: addMinutes(start, 120).toISOString() };
++}
++
++function median(values: number[]): number {
++  const sorted = [...values].sort((a, b) => a - b);
++  const middle = Math.floor(sorted.length / 2);
++  return sorted.length % 2 === 0 ? (sorted[middle - 1] + sorted[middle]) / 2 : sorted[middle];
++}
++
++describe('GET /technicians/available on a busy dispatch board', () => {
++  let app: FastifyInstance;
++
++  beforeAll(async () => {
++    ({ app } = buildTestApp());
++    const customer = await createCustomer(app);
++    const technicians: TechnicianDto[] = [];
++    for (let index = 0; index < TECHNICIANS; index += 1) {
++      const technician = await createTechnician(app, { name: `Technician ${index + 1}`, skills: ['electrical'] });
++      await setAvailability(
++        app,
++        technician.id,
++        [1, 2, 3, 4, 5].map((weekday) => ({ weekday, start: '07:00', end: '17:00' })),
++      );
++      technicians.push(technician);
++    }
++
++    // Ten appointments per technician on ten different working days, staggered between technicians so
++    // that every lookup slot clashes with some technicians but not with others.
++    for (let index = 0; index < APPOINTMENTS; index += 1) {
++      const technicianIndex = index % TECHNICIANS;
++      const technician = technicians[technicianIndex];
++      const round = Math.floor(index / TECHNICIANS);
++      const day = (round * 2 + technicianIndex) % WORKING_DAYS;
++      const startInMinutes = technicianIndex % 2 === 0 ? 7 * 60 : 13 * 60;
++      await bookAppointment(app, {
++        technicianId: technician.id,
++        workOrderRef: `WO-${String(index + 1).padStart(6, '0')}`,
++        customerId: customer.id,
++        ...slot(day, startInMinutes),
++        requiredSkill: 'electrical',
++      });
++    }
++  }, 120_000);
++
++  afterAll(async () => {
++    await app.close();
++  });
++
++  it(`answers in under ${MEDIAN_BUDGET_MS} ms (median)`, async () => {
++    const durations: number[] = [];
++    for (let lookup = 0; lookup < WARM_UP_LOOKUPS + MEASURED_LOOKUPS; lookup += 1) {
++      const { start, end } = slot(lookup % WORKING_DAYS, SLOT_STARTS_IN_MINUTES[lookup % SLOT_STARTS_IN_MINUTES.length]);
++      const startedAt = performance.now();
++      const response = await app.inject({
++        method: 'GET',
++        url: '/technicians/available',
++        query: { skill: 'electrical', start, end },
++      });
++      const duration = performance.now() - startedAt;
++
++      expect(response.statusCode).toBe(200);
++      expect(response.json<TechnicianDto[]>().length).toBeGreaterThan(0);
++      if (lookup >= WARM_UP_LOOKUPS) {
++        durations.push(duration);
++      }
++    }
++
++    expect(median(durations)).toBeLessThan(MEDIAN_BUDGET_MS);
++  });
++});
+diff --git a/test/integration/scheduling.test.ts b/test/integration/scheduling.test.ts
+index b9426bd..0ac3f31 100644
+--- a/test/integration/scheduling.test.ts
++++ b/test/integration/scheduling.test.ts
+@@ -361,6 +361,29 @@ describe('scheduling HTTP API', () => {
+       expect(response.json<TechnicianDto[]>()).toEqual([free]);
+     });
+ 
++    it('reflects a booking and its cancellation right away', async () => {
++      const { customer, technician } = await createCustomerAndTechnician();
++      const lookUp = async () => {
++        const response = await app.inject({
++          method: 'GET',
++          url: '/technicians/available?skill=electrical&start=2026-03-03T10:30:00Z&end=2026-03-03T11:30:00Z',
++        });
++        expect(response.statusCode).toBe(200);
++        return response.json<TechnicianDto[]>().map((available) => available.id);
++      };
++      expect(await lookUp()).toEqual([technician.id]);
++
++      const appointment = await bookAppointment(
++        app,
++        bookingInput({ technicianId: technician.id, customerId: customer.id }),
++      );
++      expect(await lookUp()).toEqual([]);
++
++      const cancelled = await app.inject({ method: 'POST', url: `/appointments/${appointment.id}/cancel` });
++      expect(cancelled.statusCode).toBe(200);
++      expect(await lookUp()).toEqual([technician.id]);
++    });
++
+     it('answers 400 without a skill', async () => {
+       const response = await app.inject({
+         method: 'GET',
+diff --git a/test/unit/scheduling/infrastructure/in-memory-appointment.repository.test.ts b/test/unit/scheduling/infrastructure/in-memory-appointment.repository.test.ts
+new file mode 100644
+index 0000000..48c9122
+--- /dev/null
++++ b/test/unit/scheduling/infrastructure/in-memory-appointment.repository.test.ts
+@@ -0,0 +1,52 @@
++import { InMemoryAppointmentRepository } from '../../../../src/modules/scheduling/infrastructure/persistence/in-memory-appointment.repository.js';
++import { anAppointment, aPeriod } from '../../../support/builders/scheduling.js';
++import { expectOk } from '../../../support/result.js';
++
++const CANCELLED_AT = new Date('2026-03-02T12:00:00Z');
++
++describe('InMemoryAppointmentRepository', () => {
++  describe('findBookedClashingWith', () => {
++    it('returns the booked appointments of all technicians that clash with the period, in booking order', async () => {
++      const appointments = new InMemoryAppointmentRepository();
++      // All on Tuesday, 3 March 2026 (UTC); a-1 and a-5 run from 10:00 to 12:00.
++      await appointments.save(anAppointment('a-1', { technicianId: 't-2' }));
++      await appointments.save(
++        anAppointment('a-2', { technicianId: 't-1', start: '2026-03-03T12:00:00Z', end: '2026-03-03T13:00:00Z' }),
++      );
++      await appointments.save(
++        anAppointment('a-3', { technicianId: 't-1', start: '2026-03-03T08:00:00Z', end: '2026-03-03T10:00:00Z' }),
++      );
++      await appointments.save(
++        anAppointment('a-4', { technicianId: 't-3', start: '2026-03-03T11:00:00Z', end: '2026-03-03T14:00:00Z' }),
++      );
++      await appointments.save(expectOk(anAppointment('a-5', { technicianId: 't-4' }).cancel(CANCELLED_AT)));
++
++      const clashing = await appointments.findBookedClashingWith(
++        aPeriod('2026-03-03T09:30:00Z', '2026-03-03T11:30:00Z'),
++      );
++
++      expect(clashing.map((appointment) => appointment.id)).toEqual(['a-1', 'a-3', 'a-4']);
++    });
++
++    it('does not return appointments that only touch the period', async () => {
++      const appointments = new InMemoryAppointmentRepository();
++      await appointments.save(anAppointment('a-1'));
++
++      expect(await appointments.findBookedClashingWith(aPeriod('2026-03-03T12:00:00Z', '2026-03-03T13:00:00Z'))).toEqual(
++        [],
++      );
++    });
++
++    it('returns copies, so changing them does not change what is stored', async () => {
++      const appointments = new InMemoryAppointmentRepository();
++      await appointments.save(anAppointment('a-1'));
++
++      const [clashing] = await appointments.findBookedClashingWith(
++        aPeriod('2026-03-03T10:00:00Z', '2026-03-03T11:00:00Z'),
++      );
++      clashing.start.setUTCHours(0);
++
++      expect((await appointments.findById('a-1'))?.start).toEqual(new Date('2026-03-03T10:00:00Z'));
++    });
++  });
++});

@@ -1,0 +1,159 @@
+diff --git a/src/modules/scheduling/application/use-cases/find-available-technicians.ts b/src/modules/scheduling/application/use-cases/find-available-technicians.ts
+index d10ec87..d1be32d 100644
+--- a/src/modules/scheduling/application/use-cases/find-available-technicians.ts
++++ b/src/modules/scheduling/application/use-cases/find-available-technicians.ts
+@@ -1,10 +1,7 @@
+-import type { DateRange } from '../../../../shared/kernel/date-range.js';
+ import type { EntityId } from '../../../../shared/kernel/ids.js';
+ import { ok, type Result } from '../../../../shared/kernel/result.js';
+-import { findClash } from '../../domain/appointment.js';
+ import { parsePeriod } from '../../domain/period.js';
+ import type { Skill } from '../../domain/skill.js';
+-import type { Technician } from '../../domain/technician.js';
+ import type { TechnicianDto } from '../dto/technician.dto.js';
+ import { toTechnicianDto } from '../dto/technician.mapper.js';
+ import type { AppointmentRepository } from '../ports/appointment-repository.js';
+@@ -38,17 +35,15 @@ export class FindAvailableTechnicians {
+     const technicians = await this.technicians.findAll({ skill: input.skill, active: true });
+     const candidates = technicians.filter((technician) => technician.checkCanTake(input.skill, period.value).ok);
+ 
+-    const available: Technician[] = [];
+-    for (const technician of candidates) {
+-      if (!(await this.hasClash(technician.id, period.value))) {
+-        available.push(technician);
++    // Load all appointments once and build an index of busy technicians for O(1) clash lookup.
++    const allAppointments = await this.appointments.findAll();
++    const busyTechnicianIds = new Set<EntityId>();
++    for (const appt of allAppointments) {
++      if (appt.isBooked && appt.clashesWith(period.value)) {
++        busyTechnicianIds.add(appt.technicianId);
+       }
+     }
+-    return ok(available.map(toTechnicianDto));
+-  }
+ 
+-  private async hasClash(technicianId: EntityId, period: DateRange): Promise<boolean> {
+-    const appointments = await this.appointments.findAll();
+-    return findClash(appointments, technicianId, period) !== undefined;
++    return ok(candidates.filter((t) => !busyTechnicianIds.has(t.id)).map(toTechnicianDto));
+   }
+ }
+diff --git a/test/performance/dispatch-board.test.ts b/test/performance/dispatch-board.test.ts
+new file mode 100644
+index 0000000..5eaf832
+--- /dev/null
++++ b/test/performance/dispatch-board.test.ts
+@@ -0,0 +1,113 @@
++import Fastify from 'fastify';
++
++import { FindAvailableTechnicians } from '../../src/modules/scheduling/application/use-cases/find-available-technicians.js';
++import { Appointment } from '../../src/modules/scheduling/domain/appointment.js';
++import { InMemoryAppointmentRepository } from '../../src/modules/scheduling/infrastructure/persistence/in-memory-appointment.repository.js';
++import { InMemoryTechnicianRepository } from '../../src/modules/scheduling/infrastructure/persistence/in-memory-technician.repository.js';
++import { registerErrorHandler, sendResult } from '../../src/shared/infrastructure/http/error-handler.js';
++import { parseQuery } from '../../src/shared/infrastructure/http/validation.js';
++import { DateRange } from '../../src/shared/kernel/date-range.js';
++import { aTechnician, weekdayShifts } from '../support/builders/scheduling.js';
++import { availableTechniciansQuerySchema } from '../../src/modules/scheduling/infrastructure/http/scheduling.schemas.js';
++import { expectOk } from '../support/result.js';
++
++const SKILL = 'electrical' as const;
++
++// Monday 2027-01-04 at 00:00 UTC — start of the 4-week planning horizon.
++const HORIZON_START_MS = Date.UTC(2027, 0, 4);
++const HOURS = [7, 9, 11, 13, 15] as const;
++
++function workdayStartMs(weekIndex: number, weekday: number): number {
++  // weekday: 0=Mon…4=Fri; weekIndex: 0–3
++  return HORIZON_START_MS + (weekIndex * 7 + weekday) * 86_400_000;
++}
++
++function slotUrl(dayOffset: number, hourOffset: number): string {
++  const weekIndex = Math.floor(dayOffset / 5);
++  const weekday = dayOffset % 5;
++  const baseMs = workdayStartMs(weekIndex, weekday);
++  const startHour = HOURS[hourOffset % HOURS.length];
++  const start = new Date(baseMs + startHour * 3_600_000).toISOString();
++  const end = new Date(baseMs + (startHour + 2) * 3_600_000).toISOString();
++  return `/technicians/available?skill=${SKILL}&start=${encodeURIComponent(start)}&end=${encodeURIComponent(end)}`;
++}
++
++describe('dispatch board performance', () => {
++  it(
++    'GET /technicians/available median < 50 ms with 300 technicians and 3,000 appointments',
++    async () => {
++      const techRepo = new InMemoryTechnicianRepository();
++      const apptRepo = new InMemoryAppointmentRepository();
++
++      // 300 active technicians, all with 'electrical', Mon–Fri 07:00–17:00 UTC.
++      const techIds: string[] = [];
++      for (let i = 0; i < 300; i++) {
++        const id = `tech-${i}`;
++        techIds.push(id);
++        await techRepo.save(aTechnician(id, { skills: [SKILL] }, weekdayShifts('07:00', '17:00')));
++      }
++
++      // 3,000 appointments — 10 per technician at distinct times within the horizon.
++      // Each is a 2-hour slot; different technicians share no conflicts here.
++      let apptSeq = 0;
++      const DAYS = 20; // 4 weeks of Mon–Fri
++      for (let t = 0; t < 300; t++) {
++        for (let slot = 0; slot < 10; slot++) {
++          const dayIndex = (t + slot * 30) % DAYS;
++          const slotHour = HOURS[(t * 2 + slot) % HOURS.length];
++          const weekIndex = Math.floor(dayIndex / 5);
++          const weekday = dayIndex % 5;
++          const baseMs = workdayStartMs(weekIndex, weekday);
++          const start = new Date(baseMs + slotHour * 3_600_000);
++          const end = new Date(baseMs + (slotHour + 2) * 3_600_000);
++          const period = expectOk(DateRange.create(start, end));
++          const appt = expectOk(
++            Appointment.book(
++              `appt-${apptSeq++}`,
++              { technicianId: techIds[t], workOrderRef: `WO-${apptSeq}`, customerId: 'c-1', period },
++              new Date(),
++            ),
++          );
++          await apptRepo.save(appt);
++        }
++      }
++
++      const findAvailableTechnicians = new FindAvailableTechnicians(techRepo, apptRepo);
++      const app = Fastify({ logger: false });
++      registerErrorHandler(app);
++      app.get('/technicians/available', async (request, reply) => {
++        const query = parseQuery(availableTechniciansQuerySchema, request);
++        const result = await findAvailableTechnicians.execute(query);
++        return sendResult(reply, result);
++      });
++      await app.ready();
++
++      try {
++        // 25 distinct 2-hour query slots spread across the 4-week horizon.
++        const urls = Array.from({ length: 25 }, (_, i) => slotUrl(i % 20, i));
++
++        // 5 warm-up requests.
++        for (let i = 0; i < 5; i++) {
++          const res = await app.inject({ method: 'GET', url: urls[i] });
++          expect(res.statusCode).toBe(200);
++        }
++
++        // 20 measured requests.
++        const times: number[] = [];
++        for (let i = 5; i < 25; i++) {
++          const t0 = performance.now();
++          const res = await app.inject({ method: 'GET', url: urls[i] });
++          times.push(performance.now() - t0);
++          expect(res.statusCode).toBe(200);
++        }
++
++        times.sort((a, b) => a - b);
++        const median = times[9]; // median of 20 sorted values
++        expect(median).toBeLessThan(50);
++      } finally {
++        await app.close();
++      }
++    },
++    30_000,
++  );
++});

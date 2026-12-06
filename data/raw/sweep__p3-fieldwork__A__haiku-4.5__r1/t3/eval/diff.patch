@@ -1,0 +1,143 @@
+diff --git a/src/modules/scheduling/application/use-cases/find-available-technicians.ts b/src/modules/scheduling/application/use-cases/find-available-technicians.ts
+index d10ec87..a918b48 100644
+--- a/src/modules/scheduling/application/use-cases/find-available-technicians.ts
++++ b/src/modules/scheduling/application/use-cases/find-available-technicians.ts
+@@ -1,6 +1,7 @@
+ import type { DateRange } from '../../../../shared/kernel/date-range.js';
+ import type { EntityId } from '../../../../shared/kernel/ids.js';
+ import { ok, type Result } from '../../../../shared/kernel/result.js';
++import type { Appointment } from '../../domain/appointment.js';
+ import { findClash } from '../../domain/appointment.js';
+ import { parsePeriod } from '../../domain/period.js';
+ import type { Skill } from '../../domain/skill.js';
+@@ -38,17 +39,17 @@ export class FindAvailableTechnicians {
+     const technicians = await this.technicians.findAll({ skill: input.skill, active: true });
+     const candidates = technicians.filter((technician) => technician.checkCanTake(input.skill, period.value).ok);
+ 
++    const appointments = await this.appointments.findAll();
+     const available: Technician[] = [];
+     for (const technician of candidates) {
+-      if (!(await this.hasClash(technician.id, period.value))) {
++      if (!this.hasClash(technician.id, period.value, appointments)) {
+         available.push(technician);
+       }
+     }
+     return ok(available.map(toTechnicianDto));
+   }
+ 
+-  private async hasClash(technicianId: EntityId, period: DateRange): Promise<boolean> {
+-    const appointments = await this.appointments.findAll();
++  private hasClash(technicianId: EntityId, period: DateRange, appointments: readonly Appointment[]): boolean {
+     return findClash(appointments, technicianId, period) !== undefined;
+   }
+ }
+diff --git a/test/integration/scheduling-performance.test.ts b/test/integration/scheduling-performance.test.ts
+new file mode 100644
+index 0000000..00a58ac
+--- /dev/null
++++ b/test/integration/scheduling-performance.test.ts
+@@ -0,0 +1,104 @@
++import { FindAvailableTechnicians } from '../../src/modules/scheduling/application/use-cases/find-available-technicians.js';
++import { InMemoryAppointmentRepository } from '../../src/modules/scheduling/infrastructure/persistence/in-memory-appointment.repository.js';
++import { InMemoryTechnicianRepository } from '../../src/modules/scheduling/infrastructure/persistence/in-memory-technician.repository.js';
++import { anAppointment, aTechnician, weekdayShifts } from '../support/builders/scheduling.js';
++
++describe('scheduling performance', () => {
++  it('FindAvailableTechnicians responds in under 50ms median with 300 technicians and 3000 appointments', async () => {
++    const technicians = new InMemoryTechnicianRepository();
++    const appointments = new InMemoryAppointmentRepository();
++    const findAvailableTechnicians = new FindAvailableTechnicians(technicians, appointments);
++
++    // Set up 300 technicians with electrical skill, all available Monday to Friday 07:00-17:00 UTC
++    const technicianIds: string[] = [];
++    for (let i = 0; i < 300; i++) {
++      const id = `t-perf-${i}`;
++      const technician = aTechnician(id, { skills: ['electrical'] }, weekdayShifts('07:00', '17:00'));
++      await technicians.save(technician);
++      technicianIds.push(id);
++    }
++
++    // Set up 3,000 booked appointments spread over 4 weeks starting from 2026-03-02
++    // Schedule them so that each technician gets 10 appointments
++    for (let appointmentIndex = 0; appointmentIndex < 3000; appointmentIndex++) {
++      const technicianIndex = appointmentIndex % 300;
++      const technicianId = technicianIds[technicianIndex];
++
++      // Spread appointments over 4 weeks
++      const weekOffset = Math.floor(appointmentIndex / 750);
++      const dayInWeek = (Math.floor(appointmentIndex / 150) % 5) + 1; // 1-5 for Monday-Friday
++      const baseDate = new Date('2026-03-02T00:00:00Z');
++      baseDate.setUTCDate(baseDate.getUTCDate() + weekOffset * 7 + dayInWeek - 1);
++
++      // Spread appointments during working hours (07:00-17:00)
++      const hour = 7 + (Math.floor(appointmentIndex / 10) % 9);
++      const start = new Date(baseDate);
++      start.setUTCHours(hour, 0, 0, 0);
++
++      const end = new Date(start);
++      end.setUTCHours(hour + 1, 0, 0, 0);
++
++      const appointmentId = `a-perf-${appointmentIndex}`;
++      const appointment = anAppointment(appointmentId, {
++        technicianId,
++        workOrderRef: `WO-${String(appointmentIndex).padStart(6, '0')}`,
++        customerId: 'c-perf-1',
++        start: start.toISOString(),
++        end: end.toISOString(),
++      });
++      await appointments.save(appointment);
++    }
++
++    // Make 5 warm-up requests to allow caching and JIT compilation
++    for (let i = 0; i < 5; i++) {
++      await findAvailableTechnicians.execute({
++        skill: 'electrical',
++        start: '2026-04-01T10:00:00Z',
++        end: '2026-04-01T12:00:00Z',
++      });
++    }
++
++    // Make 20 consecutive requests and measure response time
++    const measurements: number[] = [];
++    for (let i = 0; i < 20; i++) {
++      // Use different time slots within working hours over the 4-week period
++      const weekOffset = Math.floor(i / 5);
++      const dayOffset = i % 5;
++      const hour = 10 + Math.floor(i / 10);
++
++      const start = new Date('2026-03-02T00:00:00Z');
++      start.setUTCDate(start.getUTCDate() + weekOffset * 7 + dayOffset);
++      start.setUTCHours(hour, 0, 0, 0);
++
++      const end = new Date(start);
++      end.setUTCHours(hour + 2, 0, 0, 0);
++
++      const startTime = performance.now();
++      const result = await findAvailableTechnicians.execute({
++        skill: 'electrical',
++        start: start.toISOString(),
++        end: end.toISOString(),
++      });
++      const endTime = performance.now();
++
++      expect(result.ok).toBe(true);
++      if (result.ok) {
++        expect(Array.isArray(result.value)).toBe(true);
++      }
++
++      measurements.push(endTime - startTime);
++    }
++
++    // Calculate median
++    const sorted = [...measurements].sort((a, b) => a - b);
++    const median = sorted[Math.floor(sorted.length / 2)];
++
++    // eslint-disable-next-line no-console
++    console.log(`Response times: min=${Math.min(...measurements).toFixed(2)}ms, median=${median.toFixed(2)}ms, max=${Math.max(...measurements).toFixed(2)}ms`);
++    // eslint-disable-next-line no-console
++    console.log(`All times: ${measurements.map((t) => t.toFixed(2)).join(', ')}ms`);
++
++    // Target: median response time must be below 50ms
++    expect(median).toBeLessThan(50);
++  }, 60000); // 60 second timeout for setup
++});

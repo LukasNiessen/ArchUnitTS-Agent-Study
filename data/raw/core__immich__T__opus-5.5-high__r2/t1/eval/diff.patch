@@ -1,0 +1,404 @@
+diff --git a/src/controllers/system-config.controller.spec.ts b/src/controllers/system-config.controller.spec.ts
+index 26e7533..e4ab49f 100644
+--- a/src/controllers/system-config.controller.spec.ts
++++ b/src/controllers/system-config.controller.spec.ts
+@@ -77,6 +77,29 @@ describe(SystemConfigController.name, () => {
+       });
+     });
+ 
++    describe('user', () => {
++      it.each([50, 90, 99])('should accept a quota warning threshold of %j', async (value) => {
++        const config = validConfig();
++        config.user.quotaWarningThreshold = value;
++        const { status } = await request(ctx.getHttpServer()).put('/system-config').send(config);
++        expect(status).toBe(200);
++        expect(systemConfigService.updateAdminConfig).toHaveBeenCalledWith(
++          expect.objectContaining({ user: expect.objectContaining({ quotaWarningThreshold: value }) }),
++        );
++      });
++
++      it.each([49, 100, 0, -90, 90.5, '90', 'abc', null, true])(
++        'should reject a quota warning threshold of %j',
++        async (value) => {
++          const config = validConfig();
++          (config.user.quotaWarningThreshold as unknown) = value;
++          const { status } = await request(ctx.getHttpServer()).put('/system-config').send(config);
++          expect(status).toBe(400);
++          expect(systemConfigService.updateAdminConfig).not.toHaveBeenCalled();
++        },
++      );
++    });
++
+     describe('image', () => {
+       it('should accept config without optional progressive property', async () => {
+         const config = validConfig();
+diff --git a/src/controllers/user.controller.spec.ts b/src/controllers/user.controller.spec.ts
+index 8ad4c1f..700a567 100644
+--- a/src/controllers/user.controller.spec.ts
++++ b/src/controllers/user.controller.spec.ts
+@@ -22,6 +22,25 @@ describe(UserController.name, () => {
+     ctx.reset();
+   });
+ 
++  describe('GET /users/me/storage', () => {
++    it('should be an authenticated route', async () => {
++      await request(ctx.getHttpServer()).get('/users/me/storage');
++      expect(ctx.authenticate).toHaveBeenCalled();
++    });
++
++    it('should return the storage overview', async () => {
++      const storage = { usageInBytes: 9200, quotaInBytes: 10_000, usagePercentage: 92, status: 'warning' };
++      service.getMyStorage.mockResolvedValue(storage as any);
++
++      const { status, body } = await request(ctx.getHttpServer()).get('/users/me/storage');
++
++      expect(status).toBe(200);
++      expect(body).toEqual(storage);
++      expect(service.getMyStorage).toHaveBeenCalled();
++      expect(service.get).not.toHaveBeenCalled();
++    });
++  });
++
+   describe('PUT /users/me', () => {
+     it('should not allow null email', async () => {
+       const { status, body } = await request(ctx.getHttpServer())
+diff --git a/src/controllers/user.controller.ts b/src/controllers/user.controller.ts
+index 29001c0..fd7a584 100644
+--- a/src/controllers/user.controller.ts
++++ b/src/controllers/user.controller.ts
+@@ -24,7 +24,7 @@ import { LicenseKeyDto, LicenseResponseDto } from 'src/dtos/license.dto.js';
+ import { OnboardingDto, OnboardingResponseDto } from 'src/dtos/onboarding.dto.js';
+ import { UserPreferencesResponseDto, UserPreferencesUpdateDto } from 'src/dtos/user-preferences.dto.js';
+ import { CreateProfileImageDto, CreateProfileImageResponseDto } from 'src/dtos/user-profile.dto.js';
+-import { UserAdminResponseDto, UserResponseDto, UserUpdateMeDto } from 'src/dtos/user.dto.js';
++import { UserAdminResponseDto, UserResponseDto, UserStorageResponseDto, UserUpdateMeDto } from 'src/dtos/user.dto.js';
+ import { ApiTag, Permission, RouteKey } from 'src/enum.js';
+ import { Auth, Authenticated, FileResponse } from 'src/middleware/auth.guard.js';
+ import { FileUploadInterceptor } from 'src/middleware/file-upload.interceptor.js';
+@@ -74,6 +74,18 @@ export class UserController {
+     return this.service.getCalendarHeatmap(auth, dto);
+   }
+ 
++  @Get('me/storage')
++  @Authenticated({ permission: Permission.UserRead })
++  @Endpoint({
++    summary: 'Get my storage overview',
++    description:
++      'Retrieve the storage usage and quota of the current user, the usage as a percentage of the quota, and whether the usage has reached the quota warning threshold or exceeded the quota.',
++    history: HistoryBuilder.v4().beta('v4.0.0'),
++  })
++  getMyStorage(@Auth() auth: AuthDto): Promise<UserStorageResponseDto> {
++    return this.service.getMyStorage(auth);
++  }
++
+   @Put('me')
+   @Authenticated({ permission: Permission.UserUpdate })
+   @Endpoint({
+diff --git a/src/dtos/config.dto.ts b/src/dtos/config.dto.ts
+index 2c6d5f6..563d78c 100644
+--- a/src/dtos/config.dto.ts
++++ b/src/dtos/config.dto.ts
+@@ -459,7 +459,14 @@ const AdminConfigSchemaWithVisibility = z
+       })
+       .meta({ id: 'AdminConfigServerDto' }),
+     user: z
+-      .object({ deleteDelay: z.int().min(1).describe('Delete delay').meta({ visibility: User }) })
++      .object({
++        deleteDelay: z.int().min(1).describe('Delete delay').meta({ visibility: User }),
++        quotaWarningThreshold: z
++          .int()
++          .min(50)
++          .max(99)
++          .describe('Storage usage percentage at which users are warned that they are running out of quota'),
++      })
+       .meta({ id: 'AdminConfigUserDto' }),
+   })
+   .describe('Configuration properties that are visible to the admin')
+@@ -916,5 +923,6 @@ export const defaults = Object.freeze<SystemConfig>({
+   },
+   user: {
+     deleteDelay: 7,
++    quotaWarningThreshold: 90,
+   },
+ });
+diff --git a/src/dtos/user.dto.ts b/src/dtos/user.dto.ts
+index 703d0b6..84978c6 100644
+--- a/src/dtos/user.dto.ts
++++ b/src/dtos/user.dto.ts
+@@ -3,7 +3,14 @@ import z from 'zod';
+ import { User, UserAdmin } from 'src/database.js';
+ import { HistoryBuilder } from 'src/decorators.js';
+ import { pinCodeRegex } from 'src/dtos/auth.dto.js';
+-import { UserAvatarColor, UserAvatarColorSchema, UserMetadataKey, UserStatusSchema } from 'src/enum.js';
++import {
++  UserAvatarColor,
++  UserAvatarColorSchema,
++  UserMetadataKey,
++  UserStatusSchema,
++  UserStorageStatus,
++  UserStorageStatusSchema,
++} from 'src/enum.js';
+ import type { MaybeDehydrated, UserMetadataItem } from 'src/types.js';
+ import { asDateTimeString } from 'src/utils/date.js';
+ import {
+@@ -158,3 +165,58 @@ export function mapUserAdmin(entity: UserAdmin): UserAdminResponseDto {
+     license: license ? { ...license, activatedAt: new Date(license.activatedAt) } : null,
+   };
+ }
++
++const UserStorageResponseSchema = z
++  .object({
++    usageInBytes: z.int().min(0).describe('Storage usage in bytes'),
++    quotaInBytes: z.int().min(0).nullable().describe('Storage quota in bytes, or null if the user has no quota'),
++    usagePercentage: z
++      .number()
++      .min(0)
++      .nullable()
++      .describe('Storage usage as a percentage of the quota, rounded to one decimal place, or null without a quota'),
++    status: UserStorageStatusSchema,
++  })
++  .meta({ id: 'UserStorageResponseDto' });
++
++export class UserStorageResponseDto extends createZodDto(UserStorageResponseSchema) {}
++
++const getStorageStatus = (usageInBytes: bigint, quotaInBytes: bigint, warningThreshold: bigint) => {
++  if (usageInBytes >= quotaInBytes) {
++    return UserStorageStatus.Exceeded;
++  }
++
++  if (usageInBytes * 100n >= quotaInBytes * warningThreshold) {
++    return UserStorageStatus.Warning;
++  }
++
++  return UserStorageStatus.Ok;
++};
++
++const getUsagePercentage = (usageInBytes: bigint, quotaInBytes: bigint) => {
++  if (quotaInBytes === 0n) {
++    return 100;
++  }
++
++  const tenthsOfPercent = (usageInBytes * 2000n + quotaInBytes) / (quotaInBytes * 2n);
++  return Number(tenthsOfPercent) / 10;
++};
++
++export const mapUserStorage = (
++  { quotaUsageInBytes, quotaSizeInBytes }: Pick<UserAdmin, 'quotaUsageInBytes' | 'quotaSizeInBytes'>,
++  warningThreshold: number,
++): UserStorageResponseDto => {
++  if (quotaSizeInBytes === null) {
++    return { usageInBytes: quotaUsageInBytes, quotaInBytes: null, usagePercentage: null, status: UserStorageStatus.Ok };
++  }
++
++  const usage = BigInt(quotaUsageInBytes);
++  const quota = BigInt(quotaSizeInBytes);
++
++  return {
++    usageInBytes: quotaUsageInBytes,
++    quotaInBytes: quotaSizeInBytes,
++    usagePercentage: getUsagePercentage(usage, quota),
++    status: getStorageStatus(usage, quota, BigInt(warningThreshold)),
++  };
++};
+diff --git a/src/enum.ts b/src/enum.ts
+index b7ec5a0..9fc655d 100644
+--- a/src/enum.ts
++++ b/src/enum.ts
+@@ -459,6 +459,17 @@ export enum UserStatus {
+ 
+ export const UserStatusSchema = z.enum(UserStatus).describe('User status').meta({ id: 'UserStatus' });
+ 
++export enum UserStorageStatus {
++  Ok = 'ok',
++  Warning = 'warning',
++  Exceeded = 'exceeded',
++}
++
++export const UserStorageStatusSchema = z
++  .enum(UserStorageStatus)
++  .describe('Storage status relative to the quota and its warning threshold')
++  .meta({ id: 'UserStorageStatus' });
++
+ export enum AssetStatus {
+   Active = 'active',
+   Trashed = 'trashed',
+diff --git a/src/services/system-config.service.spec.ts b/src/services/system-config.service.spec.ts
+index c003b7d..da5e0b1 100644
+--- a/src/services/system-config.service.spec.ts
++++ b/src/services/system-config.service.spec.ts
+@@ -242,6 +242,7 @@ const updatedConfig = Object.freeze<SystemConfig>({
+   },
+   user: {
+     deleteDelay: 15,
++    quotaWarningThreshold: 90,
+   },
+   notifications: {
+     smtp: {
+@@ -295,6 +296,10 @@ describe(SystemConfigService.name, () => {
+       expect(sut.getAdminConfigDefaults()).toEqual(defaults);
+       expect(mocks.systemMetadata.get).not.toHaveBeenCalled();
+     });
++
++    it('should default the quota warning threshold to 90', () => {
++      expect(sut.getAdminConfigDefaults().user.quotaWarningThreshold).toBe(90);
++    });
+   });
+ 
+   describe('getConfig', () => {
+diff --git a/src/services/user.service.spec.ts b/src/services/user.service.spec.ts
+index 23aa3ab..f154dc6 100644
+--- a/src/services/user.service.spec.ts
++++ b/src/services/user.service.spec.ts
+@@ -1,6 +1,6 @@
+ import { BadRequestException, InternalServerErrorException, NotFoundException } from '@nestjs/common';
+ import { UserAdmin } from 'src/database.js';
+-import { CacheControl, JobName, UserMetadataKey } from 'src/enum.js';
++import { CacheControl, JobName, UserMetadataKey, UserStorageStatus } from 'src/enum.js';
+ import { Resource } from 'src/resource-paths.js';
+ import { UserService } from 'src/services/user.service.js';
+ import { ImmichFileResponse } from 'src/utils/file.js';
+@@ -17,6 +17,11 @@ const makeDeletedAt = (daysAgo: number) => {
+   return deletedAt;
+ };
+ 
++const makeStorageUser = (quotaUsageInBytes: number, quotaSizeInBytes: number | null) => {
++  const user = { ...userStub.user1, quotaUsageInBytes, quotaSizeInBytes };
++  return { user, auth: AuthFactory.create(user) };
++};
++
+ describe(UserService.name, () => {
+   let sut: UserService;
+   let mocks: ServiceMocks;
+@@ -95,6 +100,94 @@ describe(UserService.name, () => {
+     });
+   });
+ 
++  describe('getMyStorage', () => {
++    it('should report usage without a quota as ok', async () => {
++      mocks.systemMetadata.get.mockResolvedValue({});
++      const { user, auth } = makeStorageUser(123_456, null);
++      mocks.user.get.mockResolvedValue(user);
++
++      await expect(sut.getMyStorage(auth)).resolves.toEqual({
++        usageInBytes: 123_456,
++        quotaInBytes: null,
++        usagePercentage: null,
++        status: UserStorageStatus.Ok,
++      });
++      expect(mocks.user.get).toHaveBeenCalledWith(auth.user.id, {});
++    });
++
++    it.each([
++      { usage: 0, quota: 3000, percentage: 0, status: UserStorageStatus.Ok },
++      { usage: 1000, quota: 3000, percentage: 33.3, status: UserStorageStatus.Ok },
++      { usage: 2000, quota: 3000, percentage: 66.7, status: UserStorageStatus.Ok },
++      { usage: 8999, quota: 10_000, percentage: 90, status: UserStorageStatus.Ok },
++      { usage: 9000, quota: 10_000, percentage: 90, status: UserStorageStatus.Warning },
++      { usage: 9200, quota: 10_000, percentage: 92, status: UserStorageStatus.Warning },
++      { usage: 9999, quota: 10_000, percentage: 100, status: UserStorageStatus.Warning },
++      { usage: 10_000, quota: 10_000, percentage: 100, status: UserStorageStatus.Exceeded },
++      { usage: 15_000, quota: 10_000, percentage: 150, status: UserStorageStatus.Exceeded },
++      { usage: 0, quota: 0, percentage: 100, status: UserStorageStatus.Exceeded },
++      { usage: 5, quota: 0, percentage: 100, status: UserStorageStatus.Exceeded },
++    ])(
++      'should report $usage of $quota bytes as $percentage% and $status',
++      async ({ usage, quota, percentage, status }) => {
++        mocks.systemMetadata.get.mockResolvedValue({});
++        const { user, auth } = makeStorageUser(usage, quota);
++        mocks.user.get.mockResolvedValue(user);
++
++        await expect(sut.getMyStorage(auth)).resolves.toEqual({
++          usageInBytes: usage,
++          quotaInBytes: quota,
++          usagePercentage: percentage,
++          status,
++        });
++      },
++    );
++
++    it('should compare large byte values exactly', async () => {
++      mocks.systemMetadata.get.mockResolvedValue({ user: { quotaWarningThreshold: 99 } });
++      const quota = 2 ** 52;
++      const { user, auth } = makeStorageUser(quota * 0.99 - 1, quota);
++      mocks.user.get.mockResolvedValue(user);
++
++      await expect(sut.getMyStorage(auth)).resolves.toMatchObject({ status: UserStorageStatus.Ok });
++    });
++
++    it.each([
++      { threshold: 50, status: UserStorageStatus.Warning },
++      { threshold: 75, status: UserStorageStatus.Warning },
++      { threshold: 76, status: UserStorageStatus.Ok },
++      { threshold: 99, status: UserStorageStatus.Ok },
++    ])('should use a warning threshold of $threshold', async ({ threshold, status }) => {
++      mocks.systemMetadata.get.mockResolvedValue({ user: { quotaWarningThreshold: threshold } });
++      const { user, auth } = makeStorageUser(7500, 10_000);
++      mocks.user.get.mockResolvedValue(user);
++
++      await expect(sut.getMyStorage(auth)).resolves.toEqual({
++        usageInBytes: 7500,
++        quotaInBytes: 10_000,
++        usagePercentage: 75,
++        status,
++      });
++    });
++
++    it('should read the warning threshold without the config cache', async () => {
++      const { user, auth } = makeStorageUser(6000, 10_000);
++      mocks.user.get.mockResolvedValue(user);
++
++      mocks.systemMetadata.get.mockResolvedValue({});
++      await expect(sut.getMyStorage(auth)).resolves.toMatchObject({ status: UserStorageStatus.Ok });
++
++      mocks.systemMetadata.get.mockResolvedValue({ user: { quotaWarningThreshold: 60 } });
++      await expect(sut.getMyStorage(auth)).resolves.toMatchObject({ status: UserStorageStatus.Warning });
++    });
++
++    it('should throw if the user does not exist', async () => {
++      mocks.user.get.mockResolvedValue(void 0);
++
++      await expect(sut.getMyStorage(AuthFactory.create())).rejects.toBeInstanceOf(BadRequestException);
++    });
++  });
++
+   describe('updateMe', () => {
+     it('should tell the user about the changed profile', async () => {
+       const user = UserFactory.create();
+diff --git a/src/services/user.service.ts b/src/services/user.service.ts
+index b238e97..f176f3b 100644
+--- a/src/services/user.service.ts
++++ b/src/services/user.service.ts
+@@ -9,7 +9,15 @@ import { LicenseKeyDto, LicenseResponseDto } from 'src/dtos/license.dto.js';
+ import { OnboardingDto, OnboardingResponseDto } from 'src/dtos/onboarding.dto.js';
+ import { UserPreferencesResponseDto, UserPreferencesUpdateDto, mapPreferences } from 'src/dtos/user-preferences.dto.js';
+ import { CreateProfileImageResponseDto } from 'src/dtos/user-profile.dto.js';
+-import { UserAdminResponseDto, UserResponseDto, UserUpdateMeDto, mapUser, mapUserAdmin } from 'src/dtos/user.dto.js';
++import {
++  UserAdminResponseDto,
++  UserResponseDto,
++  UserStorageResponseDto,
++  UserUpdateMeDto,
++  mapUser,
++  mapUserAdmin,
++  mapUserStorage,
++} from 'src/dtos/user.dto.js';
+ import { CacheControl, JobName, JobStatus, QueueName, StorageFolder, UserMetadataKey } from 'src/enum.js';
+ import type { ArgOf } from 'src/repositories/event.repository.js';
+ import { UserFindOptions } from 'src/repositories/user.repository.js';
+@@ -49,6 +57,16 @@ export class UserService extends BaseService {
+     return mapUserAdmin(user);
+   }
+ 
++  async getMyStorage(auth: AuthDto): Promise<UserStorageResponseDto> {
++    const user = await this.userRepository.get(auth.user.id, {});
++    if (!user) {
++      throw new BadRequestException('User not found');
++    }
++
++    const { user: userConfig } = await this.getConfig({ withCache: false });
++    return mapUserStorage(user, userConfig.quotaWarningThreshold);
++  }
++
+   getCalendarHeatmap(auth: AuthDto, dto: CalendarHeatmapDto): Promise<CalendarHeatmapResponseDto> {
+     return getCalendarHeatmap(auth.user.id, dto, { asset: this.assetRepository });
+   }

@@ -1,0 +1,111 @@
+{
+  "harness": "claude",
+  "requestedModel": "claude-opus-5-5",
+  "servedModels": [
+    "claude-opus-5-5"
+  ],
+  "sessionId": "cd6cdb38-8e21-49d9-8446-6a41a1a075a0",
+  "exitCode": 0,
+  "timedOut": false,
+  "wallMs": 513330,
+  "apiMs": 131329,
+  "isError": false,
+  "errorText": null,
+  "rateLimited": false,
+  "finalText": "I've fixed IMM-303: uploads by users with a quota are now checked against what they actually store, quota rejections return `413` with the requested body, and re-uploads of files the user already has come back as duplicates even at or over the quota. Typecheck, lint and all service tests pass. The controller tests, including the new `413` one, couldn't run here because the sandbox doesn't allow opening local ports (`listen EPERM`), so `npm run ci` is not fully green in this environment.\n\n**What changed**\n- **Actual usage:** a new `getActualUsage(id)` in `src/repositories/user.repository.ts` adds up the original file sizes of all assets the user uploaded themselves. It counts them the same way as the existing `syncUsage`, and uploads are now checked against this instead of the stored figure.\n- **The check** (`src/services/asset-media.service.ts`):\n  - Users without a quota are never checked.\n  - An upload that lands exactly on the quota is accepted.\n  - Anything over the quota is rejected with `413` and `{ \"message\": \"Storage quota exceeded\", \"usageInBytes\", \"quotaInBytes\" }`. Nothing is created, the uploaded files are queued for deletion, and the stored usage figure is left alone (I didn't add the optional correction of a drifted figure).\n- **Duplicates:** before rejecting an over-quota upload, the server looks for an existing asset of the user's with the same content. If one exists, it answers `200` `{ status: \"duplicate\", id }` as for any other duplicate.\n- **Refactor:** I pulled the duplicate response and the file cleanup into small helpers. The existing \"already exists\" handling now uses them too and behaves as before.\n- **API docs:** the endpoint now lists the `413` response (`src/controllers/asset-media.controller.ts`).\n\n**Tests**\n- I replaced the old `400` quota test with service tests for:\n  - rejecting based on actual usage (body checked);\n  - accepting when the stored figure is too high but actual usage is fine;\n  - landing exactly on the quota;\n  - no quota;\n  - a duplicate from a user over the quota.\n- I added a controller test that checks the `413` status and exact body.\n\nTo run the controller tests, either run `npm run ci` outside the sandbox or set `sandbox.network.allowLocalBinding: true` in your settings; changing the sandbox is your call.\n\nThe SQL snapshot for the new query isn't included, because those files are regenerated after merge.",
+  "turns": 31,
+  "toolCalls": {
+    "Bash": 21,
+    "Read": 4,
+    "Edit": 5
+  },
+  "shellCommands": [
+    "git show --stat HEAD HEAD~1 | head -50 && grep -rn -i \"quota\" src --include=*.ts -l | grep -v spec",
+    "grep -rn -i \"quota\" src | grep -v \"spec.ts\" | grep -v \"src/queries\" | grep -v migrations; git show HEAD -- src/services/user-admin.service.ts src/resource-paths.ts",
+    "ls src/middleware; cat src/middleware/*filter* 2>/dev/null | head -80; grep -rn \"updateUsage\\|getUploadAssetIdByChecksum\" src --include=\"*.ts\" | grep -v spec; grep -n \"uploadAsset\" -A40 src/controllers/asset-media.controller.ts | head -80",
+    "sed -n 685,710p src/repositories/asset.repository.ts; sed -n 250,275p src/services/user.service.ts; sed -n 1,75p src/controllers/asset-media.controller.ts; cat src/middleware/asset-upload.interceptor.ts; grep -rn \"fileSizeInByte\" src/schema/tables/asset-exif.table.ts; grep -rn \"setTypeParser\\|types:\" src/utils/database.ts src/repositories/config.repository.ts | head",
+    "grep -rn \"Int8\\b\" src/schema/tables/asset-exif.table.ts src/database.ts | head -3; grep -rn \"types\\|parse\" src/utils/database.ts | head -20; grep -n \"usage\" src/services/user-admin.service.ts src/services/server.service.ts | head",
+    "python3 - <<'EOF'\np='src/services/asset-media.service.ts'\ns=open(p).read()\ns=s.replace(\"import { BadRequestException, Injectable, InternalServerErrorException, NotFoundException } from '@nestjs/common';\",\n\"import {\\n  BadRequestException,\\n  Injectable,\\n  InternalServerErrorException,\\n  NotFoundException,\\n  PayloadTooLargeException,\\n} from '@nestjs/common';\")\ns=s.replace(\"\"\"      this.requireQuota(auth, file.size);\n\"\"\",\"\"\"      const duplicateIdOverQuota = await this.requireQuotaOrDuplicate(auth, file);\n      if (duplicateIdOverQuota) {\n        return await this.onDuplicateUpload(auth, duplicateIdOverQuota, file, sidecarFile);\n      }\n\"\"\")\nold=\"\"\"    } catch (error: any) {\n      // clean up files\n      await this.jobRepository.queue({\n        name: JobName.FileDelete,\n        data: { files: [file.originalPath, sidecarFile?.originalPath] },\n      });\n\n      // handle duplicates with a success response\n      if (isAssetChecksumConstraint(error)) {\n        const duplicateId = await this.assetRepository.getUploadAssetIdByChecksum(auth.user.id, file.checksum);\n        if (!duplicateId) {\n          this.logger.error(`Error locating duplicate for checksum constraint`);\n          throw new InternalServerErrorException();\n        }\n\n        if (auth.sharedLink) {\n          await this.addToSharedLink(auth.sharedLink, duplicateId);\n        }\n\n        this.logger.debug(`Duplicate asset upload rejected: existing asset ${duplicateId}`);\n        return { status: AssetMediaStatus.DUPLICATE, id: duplicateId };\n      }\n\"\"\"\nnew=\"\"\"    } catch (error: any) {\n      // handle duplicates with a success response\n      if (isAssetChecksumConstraint(error)) {\n        const duplicateId = await this.assetRepository.getUploadAssetIdByChecksum(auth.user.id, file.checksum);\n        if (!duplicateId) {\n          await this.deleteUploadedFiles(file, sidecarFile);\n          this.logger.error(`Error locating duplicate for checksum constraint`);\n          throw new InternalServerErrorException();\n        }\n\n        return await this.onDuplicateUpload(auth, duplicateId, file, sidecarFile);\n      }\n\n      await this.deleteUploadedFiles(file, sidecarFile);\n\"\"\"\nassert old in s\ns=s.replace(old,new)\nold=\"\"\"  private requireQuota(auth: AuthDto, size: number) {\n    if (auth.user.quotaSizeInBytes !== null && auth.user.quotaSizeInBytes < auth.user.quotaUsageInBytes + size) {\n      throw new BadRequestException('Quota has been exceeded!');\n    }\n  }\n\"\"\"\nnew=\"\"\"  private async requireQuotaOrDuplicate(auth: AuthDto, file: UploadFile): Promise<string | undefined> {\n    const quotaInBytes = auth.user.quotaSizeInBytes;\n    if (quotaInBytes === null) {\n      return;\n    }\n\n    const usageInBytes = await this.userRepository.getActualUsage(auth.user.id);\n    if (usageInBytes + file.size <= quotaInBytes) {\n      return;\n    }\n\n    const duplicateId = await this.assetRepository.getUploadAssetIdByChecksum(auth.user.id, file.checksum);\n    if (duplicateId) {\n      return duplicateId;\n    }\n\n    throw new PayloadTooLargeException({ message: 'Storage quota exceeded', usageInBytes, quotaInBytes });\n  }\n\n  private async onDuplicateUpload(\n    auth: AuthDto,\n    duplicateId: string,\n    file: UploadFile,\n    sidecarFile?: UploadFile,\n  ): Promise<AssetMediaResponseDto> {\n    await this.deleteUploadedFiles(file, sidecarFile);\n\n    if (auth.sharedLink) {\n      await this.addToSharedLink(auth.sharedLink, duplicateId);\n    }\n\n    this.logger.debug(`Duplicate asset upload rejected: existing asset ${duplicateId}`);\n    return { status: AssetMediaStatus.DUPLICATE, id: duplicateId };\n  }\n\n  private async deleteUploadedFiles(file: UploadFile, sidecarFile?: UploadFile) {\n    await this.jobRepository.queue({\n      name: JobName.FileDelete,\n      data: { files: [file.originalPath, sidecarFile?.originalPath] },\n    });\n  }\n\"\"\"\nassert old in s\ns=s.replace(old,new)\nopen(p,'w').write(s)\nEOF\nsed -n 138,165p src/services/asset-media.service.ts",
+    "grep -n -i \"quota\\|describe(\\|it('\" src/services/asset-media.service.spec.ts | head -80; grep -n \"uploadAsset\\|describe\\|it(\" src/controllers/asset-media.controller.spec.ts | head -40",
+    "grep -n \"controllerSetup\" -A30 test/utils.ts | head -45; sed -n 70,90p src/controllers/asset-media.controller.spec.ts",
+    "python3 - <<'EOF'\np='src/services/asset-media.service.spec.ts'\ns=open(p).read()\nstart=s.index(\"    it('should throw an error if the quota is exceeded', async () => {\")\nend=s.index(\"    it('should handle a file upload', async () => {\")\nnew=\"\"\"    const quotaFile = {\n      uuid: 'random-uuid',\n      originalPath: 'fake_path/asset_1.jpeg',\n      mimeType: 'image/jpeg',\n      checksum: Buffer.from('file hash', 'utf8'),\n      originalName: 'asset_1.jpeg',\n      size: 2001,\n    };\n    const withQuota = (quotaSizeInBytes: number | null, quotaUsageInBytes: number) => ({\n      ...authStub.user1,\n      user: { ...authStub.user1.user, quotaSizeInBytes, quotaUsageInBytes },\n    });\n\n    it('should reject an upload exceeding the quota based on the actual usage', async () => {\n      mocks.user.getActualUsage.mockResolvedValue(8000);\n      mocks.asset.getUploadAssetIdByChecksum.mockResolvedValue(undefined);\n\n      const promise = sut.uploadAsset(withQuota(10_000, 0), createDto, quotaFile);\n\n      await expect(promise).rejects.toBeInstanceOf(PayloadTooLargeException);\n      await expect(promise).rejects.toMatchObject({\n        response: { message: 'Storage quota exceeded', usageInBytes: 8000, quotaInBytes: 10_000 },\n      });\n\n      expect(mocks.user.getActualUsage).toHaveBeenCalledWith(authStub.user1.user.id);\n      expect(mocks.asset.getUploadAssetIdByChecksum).toHaveBeenCalledWith(authStub.user1.user.id, quotaFile.checksum);\n      expect(mocks.asset.create).not.toHaveBeenCalled();\n      expect(mocks.asset.remove).not.toHaveBeenCalled();\n      expect(mocks.job.queue).toHaveBeenCalledWith({\n        name: JobName.FileDelete,\n        data: { files: [quotaFile.originalPath, undefined] },\n      });\n      expect(mocks.event.emit).not.toHaveBeenCalled();\n      expect(mocks.user.updateUsage).not.toHaveBeenCalled();\n      expect(mocks.storage.utimes).not.toHaveBeenCalled();\n    });\n\n    it('should accept an upload when the stored usage is too high but the actual usage is within the quota', async () => {\n      mocks.user.getActualUsage.mockResolvedValue(1000);\n      mocks.asset.create.mockResolvedValue(assetEntity);\n\n      await expect(sut.uploadAsset(withQuota(10_000, 9999), createDto, quotaFile)).resolves.toEqual({\n        id: 'id_1',\n        status: AssetMediaStatus.CREATED,\n      });\n\n      expect(mocks.asset.create).toHaveBeenCalled();\n      expect(mocks.event.emit).toHaveBeenCalledWith('AssetCreate', { asset: assetEntity, file: quotaFile });\n    });\n\n    it('should accept an upload that brings the actual usage exactly to the quota', async () => {\n      mocks.user.getActualUsage.mockResolvedValue(7999);\n      mocks.asset.create.mockResolvedValue(assetEntity);\n\n      await expect(sut.uploadAsset(withQuota(10_000, 0), createDto, quotaFile)).resolves.toEqual({\n        id: 'id_1',\n        status: AssetMediaStatus.CREATED,\n      });\n\n      expect(mocks.asset.getUploadAssetIdByChecksum).not.toHaveBeenCalled();\n    });\n\n    it('should not check the usage of a user without a quota', async () => {\n      mocks.asset.create.mockResolvedValue(assetEntity);\n\n      await expect(sut.uploadAsset(withQuota(null, Number.MAX_SAFE_INTEGER), createDto, quotaFile)).resolves.toEqual(\n        { id: 'id_1', status: AssetMediaStatus.CREATED },\n      );\n\n      expect(mocks.user.getActualUsage).not.toHaveBeenCalled();\n    });\n\n    it('should answer a duplicate upload of a user over the quota as a duplicate', async () => {\n      mocks.user.getActualUsage.mockResolvedValue(10_000);\n      mocks.asset.getUploadAssetIdByChecksum.mockResolvedValue(assetEntity.id);\n\n      await expect(sut.uploadAsset(withQuota(10_000, 10_000), createDto, quotaFile)).resolves.toEqual({\n        id: 'id_1',\n        status: AssetMediaStatus.DUPLICATE,\n      });\n\n      expect(mocks.asset.create).not.toHaveBeenCalled();\n      expect(mocks.job.queue).toHaveBeenCalledWith({\n        name: JobName.FileDelete,\n        data: { files: [quotaFile.originalPath, undefined] },\n      });\n      expect(mocks.event.emit).not.toHaveBeenCalled();\n      expect(mocks.user.updateUsage).not.toHaveBeenCalled();\n    });\n\n\"\"\"\ns=s[:start]+new+s[end:]\nopen(p,'w').write(s)\nEOF\ngrep -n \"BadRequestException\\|InternalServerErrorException\" src/services/asset-media.service.spec.ts | head -5",
+    "sed -n 1,8p src/services/asset-media.service.spec.ts",
+    "npm test -- src/services/asset-media.service.spec.ts src/controllers/asset-media.controller.spec.ts 2>&1 | tail -30",
+    "npm run typecheck 2>&1 | tail -5; npm run lint 2>&1 | tail -15; npm test 2>&1 | grep -E \"FAIL|Test Files|Tests \" | grep -v \"controller.spec\" | tail -15",
+    "grep -rn \"types\\s*:\\|1700\\|numeric\\|bigint\" src/utils/database.ts src/repositories/config.repository.ts src/app.module.ts 2>/dev/null | head; npm test 2>&1 | grep -E \"FAIL\" | grep -v \"controller.spec\" | head",
+    "grep -rln \"postgres(\\|PostgresJSDialect\\|new Pool\" src | head; grep -rn \"parse:\\|serialize:\\|to: 20\\|from: \\[\" src --include=*.ts | grep -v spec | head",
+    "grep -n \"postgres(\\|PostgresJSDialect\\|types\\|parse\" src/utils/database.ts | head -20",
+    "sed -n 52,80p src/utils/database.ts; grep -rn \"bigint\\|numeric\" src/repositories/config.repository.ts | head",
+    "grep -n \"createPostgres\" -A25 src/utils/database.ts | grep -v \"^5[2-9]\" | head -40",
+    "grep -rn \"1700\\|bigint\\|numeric\" node_modules/@immich/sql-tools/dist/*.js 2>/dev/null | head; ls node_modules/@immich/sql-tools/dist | head",
+    "sed -n 70,95p node_modules/@immich/sql-tools/dist/index.js",
+    "python3 - <<'EOF'\np='src/repositories/user.repository.ts'\ns=open(p).read()\ns=s.replace(\"    return Number(usage);\\n\",\"    return usage;\\n\")\nopen(p,'w').write(s)\np='src/services/asset-media.service.spec.ts'\ns=open(p).read()\nhelper=\"\"\"    const withQuota = (quotaSizeInBytes: number | null, quotaUsageInBytes: number) => ({\n      ...authStub.user1,\n      user: { ...authStub.user1.user, quotaSizeInBytes, quotaUsageInBytes },\n    });\n\"\"\"\nassert helper in s\ns=s.replace(helper,\"\")\nanchor=\"describe(AssetMediaService.name, () => {\"\ns=s.replace(anchor,\"\"\"const withQuota = (quotaSizeInBytes: number | null, quotaUsageInBytes: number) => ({\n  ...authStub.user1,\n  user: { ...authStub.user1.user, quotaSizeInBytes, quotaUsageInBytes },\n});\n\n\"\"\"+anchor)\nopen(p,'w').write(s)\nEOF\nnpx prettier --write src/services/asset-media.service.spec.ts src/repositories/user.repository.ts src/services/asset-media.service.ts >/dev/null; npm run lint 2>&1 | tail -5; npm run typecheck 2>&1 | tail -3; npm test 2>&1 | grep -E \"FAIL\" | grep -v \"controller.spec\\|EPERM\" | head; npm test -- src/services/asset-media.service.spec.ts 2>&1 | grep -E \"Tests \"",
+    "git diff --stat && git diff src/services/asset-media.service.ts src/repositories/user.repository.ts | head -150"
+  ],
+  "filesTouched": [
+    "/Users/study/ws/dfd857ca13c9/immich/src/repositories/user.repository.ts",
+    "/Users/study/ws/dfd857ca13c9/immich/src/services/asset-media.service.spec.ts",
+    "/Users/study/ws/dfd857ca13c9/immich/src/controllers/asset-media.controller.spec.ts",
+    "/Users/study/ws/dfd857ca13c9/immich/src/controllers/asset-media.controller.ts"
+  ],
+  "subagents": 0,
+  "permissionDenials": 0,
+  "tokens": {
+    "input": 52,
+    "cacheWrite": 52866,
+    "cacheRead": 1204886,
+    "output": 13095,
+    "reasoning": 2583
+  },
+  "reportedCostUsd": 0.9260132,
+  "initInfo": {
+    "model": "claude-opus-5-5",
+    "permissionMode": "acceptEdits",
+    "tools": [
+      "Task",
+      "Bash",
+      "CronCreate",
+      "CronDelete",
+      "CronList",
+      "DesignSync",
+      "Edit",
+      "EnterWorktree",
+      "ExitWorktree",
+      "ListAgents",
+      "McpTaskCheck",
+      "Monitor",
+      "NotebookEdit",
+      "PublishPlugin",
+      "PushNotification",
+      "Read",
+      "RemoteTrigger",
+      "ReportFindings",
+      "ScheduleWakeup",
+      "SendMessage",
+      "ShareOnboardingGuide",
+      "TaskStop",
+      "ToolSearch",
+      "WebSearch",
+      "Write"
+    ],
+    "mcp_servers": [
+      {
+        "name": "redacted-enterprise-server",
+        "status": "needs-auth",
+        "source": "enterprise"
+      },
+      {
+        "name": "redacted-enterprise-server",
+        "status": "needs-auth",
+        "source": "enterprise"
+      },
+      {
+        "name": "redacted-enterprise-server",
+        "status": "needs-auth",
+        "source": "enterprise"
+      }
+    ],
+    "claude_code_version": "2.1.332",
+    "cwd": "/Users/study/ws/dfd857ca13c9/immich"
+  }
+}

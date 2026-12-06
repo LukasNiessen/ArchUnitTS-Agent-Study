@@ -1,0 +1,165 @@
+diff --git a/src/dtos/user.dto.ts b/src/dtos/user.dto.ts
+index e134ab2..2c01d7a 100644
+--- a/src/dtos/user.dto.ts
++++ b/src/dtos/user.dto.ts
+@@ -167,6 +167,11 @@ export const computeStorageStatus = (
+   return UserStorageStatus.Ok;
+ };
+ 
++export const computeUsagePercentage = (usageInBytes: number, quotaInBytes: number): number => {
++  if (quotaInBytes === 0) return 100;
++  return Math.round((usageInBytes / quotaInBytes) * 1000) / 10;
++};
++
+ export function mapUserAdmin(entity: UserAdmin, threshold = 90): UserAdminResponseDto {
+   const metadata = entity.metadata || [];
+   const license = metadata.find(
+diff --git a/src/services/asset-media.service.spec.ts b/src/services/asset-media.service.spec.ts
+index 4735511..ca88f65 100644
+--- a/src/services/asset-media.service.spec.ts
++++ b/src/services/asset-media.service.spec.ts
+@@ -341,6 +341,27 @@ describe(AssetMediaService.name, () => {
+       );
+     });
+ 
++    it('should throw 413 when the user has a 0-byte quota', async () => {
++      const file = {
++        uuid: 'random-uuid',
++        originalPath: 'fake_path/asset_1.jpeg',
++        mimeType: 'image/jpeg',
++        checksum: Buffer.from('file hash', 'utf8'),
++        originalName: 'asset_1.jpeg',
++        size: 1,
++      };
++
++      mocks.asset.getUploadAssetIdByChecksum.mockResolvedValue(undefined);
++      mocks.user.getStorageUsage.mockResolvedValue(0);
++
++      const auth = { ...authStub.admin, user: { ...authStub.admin.user, quotaSizeInBytes: 0, quotaUsageInBytes: 0 } };
++      const error = await sut.uploadAsset(auth, createDto, file).catch((error_) => error_);
++
++      expect(error).toBeInstanceOf(HttpException);
++      expect(error.getStatus()).toBe(HttpStatus.PAYLOAD_TOO_LARGE);
++      expect(error.getResponse()).toEqual({ message: 'Storage quota exceeded', usageInBytes: 0, quotaInBytes: 0 });
++    });
++
+     it('should recognise a duplicate even when the user is at or over their quota', async () => {
+       const file = {
+         uuid: 'random-uuid',
+diff --git a/src/services/user-admin.service.spec.ts b/src/services/user-admin.service.spec.ts
+index ed0fa1d..393e6cc 100644
+--- a/src/services/user-admin.service.spec.ts
++++ b/src/services/user-admin.service.spec.ts
+@@ -380,5 +380,33 @@ describe(UserAdminService.name, () => {
+         status: UserStorageStatus.Exceeded,
+       });
+     });
++
++    it('should return exceeded status and 100% when quota is 0 bytes regardless of usage', async () => {
++      const user = UserFactory.create({ quotaSizeInBytes: 0, quotaUsageInBytes: 0 });
++      mocks.user.get.mockResolvedValue(user);
++      mocks.user.syncUsage.mockResolvedValue();
++      mocks.systemMetadata.get.mockResolvedValue({ user: { quotaWarningThreshold: 90 } });
++
++      await expect(sut.recalculateStorage(authStub.admin, user.id)).resolves.toEqual({
++        usageInBytes: 0,
++        quotaInBytes: 0,
++        usagePercentage: 100,
++        status: UserStorageStatus.Exceeded,
++      });
++    });
++
++    it('should not cap usage percentage above 100', async () => {
++      const user = UserFactory.create({ quotaSizeInBytes: 3000, quotaUsageInBytes: 10_000 });
++      mocks.user.get.mockResolvedValue(user);
++      mocks.user.syncUsage.mockResolvedValue();
++      mocks.systemMetadata.get.mockResolvedValue({ user: { quotaWarningThreshold: 90 } });
++
++      await expect(sut.recalculateStorage(authStub.admin, user.id)).resolves.toEqual({
++        usageInBytes: 10_000,
++        quotaInBytes: 3000,
++        usagePercentage: 333.3,
++        status: UserStorageStatus.Exceeded,
++      });
++    });
+   });
+ });
+diff --git a/src/services/user-admin.service.ts b/src/services/user-admin.service.ts
+index 4b9e9dd..c9868d1 100644
+--- a/src/services/user-admin.service.ts
++++ b/src/services/user-admin.service.ts
+@@ -17,6 +17,7 @@ import {
+   UserAdminUpdateDto,
+   UserStorageResponseDto,
+   computeStorageStatus,
++  computeUsagePercentage,
+   mapUserAdmin,
+ } from 'src/dtos/user.dto.js';
+ import { JobName, UserMetadataKey, UserStatus, UserStorageStatus } from 'src/enum.js';
+@@ -180,7 +181,7 @@ export class UserAdminService extends BaseService {
+ 
+     const threshold = config.user.quotaWarningThreshold;
+     const status = computeStorageStatus(usageInBytes, quotaInBytes, threshold);
+-    const usagePercentage = Math.round((usageInBytes / quotaInBytes) * 1000) / 10;
++    const usagePercentage = computeUsagePercentage(usageInBytes, quotaInBytes);
+ 
+     return { usageInBytes, quotaInBytes, usagePercentage, status };
+   }
+diff --git a/src/services/user.service.spec.ts b/src/services/user.service.spec.ts
+index ffb849b..a949108 100644
+--- a/src/services/user.service.spec.ts
++++ b/src/services/user.service.spec.ts
+@@ -167,6 +167,32 @@ describe(UserService.name, () => {
+       });
+     });
+ 
++    it('should return exceeded status and 100% when quota is 0 bytes regardless of usage', async () => {
++      const user = UserFactory.create({ quotaSizeInBytes: 0, quotaUsageInBytes: 0 });
++      mocks.user.get.mockResolvedValue(user);
++      mocks.systemMetadata.get.mockResolvedValue({ user: { quotaWarningThreshold: 90 } });
++
++      await expect(sut.getMyStorage(AuthFactory.create(user))).resolves.toEqual({
++        usageInBytes: 0,
++        quotaInBytes: 0,
++        usagePercentage: 100,
++        status: UserStorageStatus.Exceeded,
++      });
++    });
++
++    it('should not cap usage percentage above 100', async () => {
++      const user = UserFactory.create({ quotaSizeInBytes: 8000, quotaUsageInBytes: 9000 });
++      mocks.user.get.mockResolvedValue(user);
++      mocks.systemMetadata.get.mockResolvedValue({ user: { quotaWarningThreshold: 90 } });
++
++      await expect(sut.getMyStorage(AuthFactory.create(user))).resolves.toEqual({
++        usageInBytes: 9000,
++        quotaInBytes: 8000,
++        usagePercentage: 112.5,
++        status: UserStorageStatus.Exceeded,
++      });
++    });
++
+     it('should throw when user is not found', async () => {
+       mocks.user.get.mockResolvedValue(void 0);
+ 
+diff --git a/src/services/user.service.ts b/src/services/user.service.ts
+index 44a70dc..2c04821 100644
+--- a/src/services/user.service.ts
++++ b/src/services/user.service.ts
+@@ -15,6 +15,7 @@ import {
+   UserStorageResponseDto,
+   UserUpdateMeDto,
+   computeStorageStatus,
++  computeUsagePercentage,
+   mapUser,
+   mapUserAdmin,
+ } from 'src/dtos/user.dto.js';
+@@ -76,7 +77,7 @@ export class UserService extends BaseService {
+     const config = await this.getConfig({ withCache: true });
+     const threshold = config.user.quotaWarningThreshold;
+     const status = computeStorageStatus(usageInBytes, quotaInBytes, threshold);
+-    const usagePercentage = Math.round((usageInBytes / quotaInBytes) * 1000) / 10;
++    const usagePercentage = computeUsagePercentage(usageInBytes, quotaInBytes);
+ 
+     return { usageInBytes, quotaInBytes, usagePercentage, status };
+   }

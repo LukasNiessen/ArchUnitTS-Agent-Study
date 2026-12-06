@@ -1,0 +1,358 @@
+diff --git a/src/controllers/user-admin.controller.spec.ts b/src/controllers/user-admin.controller.spec.ts
+index 37e4d3a..4d731f4 100644
+--- a/src/controllers/user-admin.controller.spec.ts
++++ b/src/controllers/user-admin.controller.spec.ts
+@@ -90,6 +90,24 @@ describe(UserAdminController.name, () => {
+     });
+   });
+ 
++  describe('POST /admin/users/:id/storage/recalculate', () => {
++    it('should require a valid UUID', async () => {
++      const { status, body } = await request(ctx.getHttpServer())
++        .post(`/admin/users/not-a-uuid/storage/recalculate`)
++        .set('Authorization', 'Bearer token');
++      expect(status).toBe(400);
++      expect(body).toEqual(errorDto.validationError([{ path: ['id'], message: 'Invalid UUID' }]));
++    });
++
++    it('should call recalculateStorage with the user id', async () => {
++      const id = factory.uuid();
++      await request(ctx.getHttpServer())
++        .post(`/admin/users/${id}/storage/recalculate`)
++        .set('Authorization', 'Bearer token');
++      expect(service.recalculateStorage).toHaveBeenCalledWith(undefined, id);
++    });
++  });
++
+   describe('PUT /admin/users/:id', () => {
+     it(`should not allow decimal quota`, async () => {
+       const { status, body } = await request(ctx.getHttpServer())
+diff --git a/src/controllers/user-admin.controller.ts b/src/controllers/user-admin.controller.ts
+index e15cef2..c21b806 100644
+--- a/src/controllers/user-admin.controller.ts
++++ b/src/controllers/user-admin.controller.ts
+@@ -12,6 +12,7 @@ import {
+   UserAdminResponseDto,
+   UserAdminSearchDto,
+   UserAdminUpdateDto,
++  UserStorageResponseDto,
+ } from 'src/dtos/user.dto.js';
+ import { ApiTag, Permission } from 'src/enum.js';
+ import { Auth, Authenticated } from 'src/middleware/auth.guard.js';
+@@ -186,4 +187,16 @@ export class UserAdminController {
+   restoreUserAdmin(@Auth() auth: AuthDto, @Param() { id }: UUIDParamDto): Promise<UserAdminResponseDto> {
+     return this.service.restore(auth, id);
+   }
++
++  @Post(':id/storage/recalculate')
++  @Authenticated({ permission: Permission.AdminUserUpdate, admin: true })
++  @HttpCode(HttpStatus.OK)
++  @Endpoint({
++    summary: 'Recalculate user storage',
++    description: 'Recalculate the storage usage of a specific user.',
++    history: new HistoryBuilder().added('v3').stable('v3'),
++  })
++  recalculateStorageAdmin(@Auth() auth: AuthDto, @Param() { id }: UUIDParamDto): Promise<UserStorageResponseDto> {
++    return this.service.recalculateStorage(auth, id);
++  }
+ }
+diff --git a/src/dtos/user.dto.ts b/src/dtos/user.dto.ts
+index f8928c6..ff791a4 100644
+--- a/src/dtos/user.dto.ts
++++ b/src/dtos/user.dto.ts
+@@ -3,7 +3,7 @@ import z from 'zod';
+ import { User, UserAdmin } from 'src/database.js';
+ import { HistoryBuilder } from 'src/decorators.js';
+ import { pinCodeRegex } from 'src/dtos/auth.dto.js';
+-import { UserAvatarColor, UserAvatarColorSchema, UserMetadataKey, UserStatusSchema, UserStorageStatusSchema } from 'src/enum.js';
++import { UserAvatarColor, UserAvatarColorSchema, UserMetadataKey, UserStatusSchema, UserStorageStatus, UserStorageStatusSchema } from 'src/enum.js';
+ import type { MaybeDehydrated, UserMetadataItem } from 'src/types.js';
+ import { asDateTimeString } from 'src/utils/date.js';
+ import {
+@@ -78,8 +78,16 @@ export const mapUser = (entity: MaybeDehydrated<User | UserAdmin>): UserResponse
+ export class UserAdminSearchDto extends createZodDto({
+   withDeleted: stringToBool.optional().describe('Include deleted users'),
+   id: z.uuidv4().optional().describe('User ID filter'),
++  storageStatus: UserStorageStatusSchema.optional().describe('Filter by storage status'),
+ }) {}
+ 
++export const computeStorageStatus = (usageInBytes: number, quotaInBytes: number | null, threshold: number): UserStorageStatus => {
++  if (quotaInBytes === null) return UserStorageStatus.Ok;
++  if (usageInBytes >= quotaInBytes) return UserStorageStatus.Exceeded;
++  if (usageInBytes * 100 >= quotaInBytes * threshold) return UserStorageStatus.Warning;
++  return UserStorageStatus.Ok;
++};
++
+ export const UserAdminCreateSchema = z
+   .object({
+     email: toEmail.describe('User email'),
+@@ -131,6 +139,7 @@ const UserAdminResponseSchema = UserResponseSchema.extend({
+   quotaSizeInBytes: z.int().min(0).nullable().describe('Storage quota in bytes'),
+   quotaUsageInBytes: z.int().min(0).nullable().describe('Storage usage in bytes'),
+   status: UserStatusSchema,
++  storageStatus: UserStorageStatusSchema,
+   license: UserLicenseSchema.nullable(),
+ }).meta({ id: 'UserAdminResponseDto' });
+ 
+@@ -147,7 +156,7 @@ export const UserStorageResponseSchema = z
+ 
+ export class UserStorageResponseDto extends createZodDto(UserStorageResponseSchema) {}
+ 
+-export function mapUserAdmin(entity: UserAdmin): UserAdminResponseDto {
++export function mapUserAdmin(entity: UserAdmin, quotaWarningThreshold = 90): UserAdminResponseDto {
+   const metadata = entity.metadata || [];
+   const license = metadata.find(
+     (item): item is UserMetadataItem<UserMetadataKey.License> => item.key === UserMetadataKey.License,
+@@ -166,6 +175,7 @@ export function mapUserAdmin(entity: UserAdmin): UserAdminResponseDto {
+     quotaSizeInBytes: entity.quotaSizeInBytes,
+     quotaUsageInBytes: entity.quotaUsageInBytes,
+     status: entity.status,
++    storageStatus: computeStorageStatus(entity.quotaUsageInBytes, entity.quotaSizeInBytes, quotaWarningThreshold),
+     license: license ? { ...license, activatedAt: new Date(license.activatedAt) } : null,
+   };
+ }
+diff --git a/src/services/user-admin.service.spec.ts b/src/services/user-admin.service.spec.ts
+index f0ee106..e7881fe 100644
+--- a/src/services/user-admin.service.spec.ts
++++ b/src/services/user-admin.service.spec.ts
+@@ -1,7 +1,7 @@
+ import { BadRequestException, ForbiddenException } from '@nestjs/common';
+ import { describe } from 'vitest';
+ import { mapUserAdmin } from 'src/dtos/user.dto.js';
+-import { AlbumUserRole, JobName, UserMetadataKey, UserStatus } from 'src/enum.js';
++import { AlbumUserRole, JobName, UserMetadataKey, UserStatus, UserStorageStatus } from 'src/enum.js';
+ import { Resource } from 'src/resource-paths.js';
+ import { UserAdminService } from 'src/services/user-admin.service.js';
+ import { AlbumFactory } from 'test/factories/album.factory.js';
+@@ -316,4 +316,118 @@ describe(UserAdminService.name, () => {
+       });
+     });
+   });
++
++  describe('search', () => {
++    it('should return all users', async () => {
++      const users = [UserFactory.create(), UserFactory.create()];
++      mocks.user.getList.mockResolvedValue(users);
++      const result = await sut.search(authStub.admin, {});
++      expect(result).toHaveLength(2);
++    });
++
++    it('should include storageStatus ok for users without quota', async () => {
++      const user = UserFactory.create({ quotaSizeInBytes: null, quotaUsageInBytes: 0 });
++      mocks.user.getList.mockResolvedValue([user]);
++      const [result] = await sut.search(authStub.admin, {});
++      expect(result.storageStatus).toBe(UserStorageStatus.Ok);
++    });
++
++    it('should filter by storageStatus exceeded', async () => {
++      const exceeded = UserFactory.create({ quotaSizeInBytes: 10_000, quotaUsageInBytes: 10_000 });
++      const ok = UserFactory.create({ quotaSizeInBytes: null, quotaUsageInBytes: 0 });
++      mocks.user.getList.mockResolvedValue([exceeded, ok]);
++      const result = await sut.search(authStub.admin, { storageStatus: UserStorageStatus.Exceeded });
++      expect(result).toHaveLength(1);
++      expect(result[0].storageStatus).toBe(UserStorageStatus.Exceeded);
++    });
++
++    it('should filter by storageStatus ok', async () => {
++      const exceeded = UserFactory.create({ quotaSizeInBytes: 10_000, quotaUsageInBytes: 10_000 });
++      const ok = UserFactory.create({ quotaSizeInBytes: null, quotaUsageInBytes: 0 });
++      mocks.user.getList.mockResolvedValue([exceeded, ok]);
++      const result = await sut.search(authStub.admin, { storageStatus: UserStorageStatus.Ok });
++      expect(result).toHaveLength(1);
++      expect(result[0].storageStatus).toBe(UserStorageStatus.Ok);
++    });
++
++    it('should use quotaWarningThreshold from config for warning status', async () => {
++      mocks.systemMetadata.get.mockResolvedValue({ user: { quotaWarningThreshold: 50 } });
++      const user = UserFactory.create({ quotaSizeInBytes: 10_000, quotaUsageInBytes: 5000 });
++      mocks.user.getList.mockResolvedValue([user]);
++      const result = await sut.search(authStub.admin, { storageStatus: UserStorageStatus.Warning });
++      expect(result).toHaveLength(1);
++      expect(result[0].storageStatus).toBe(UserStorageStatus.Warning);
++    });
++  });
++
++  describe('get', () => {
++    it('should throw if user not found', async () => {
++      mocks.user.get.mockResolvedValue(void 0);
++      await expect(sut.get(authStub.admin, 'not-found')).rejects.toBeInstanceOf(BadRequestException);
++    });
++
++    it('should return user with storageStatus ok when no quota', async () => {
++      const user = UserFactory.create({ quotaSizeInBytes: null, quotaUsageInBytes: 0 });
++      mocks.user.get.mockResolvedValue(user);
++      await expect(sut.get(authStub.admin, user.id)).resolves.toMatchObject({
++        storageStatus: UserStorageStatus.Ok,
++      });
++    });
++
++    it('should return user with storageStatus exceeded', async () => {
++      const user = UserFactory.create({ quotaSizeInBytes: 10_000, quotaUsageInBytes: 10_000 });
++      mocks.user.get.mockResolvedValue(user);
++      await expect(sut.get(authStub.admin, user.id)).resolves.toMatchObject({
++        storageStatus: UserStorageStatus.Exceeded,
++      });
++    });
++  });
++
++  describe('recalculateStorage', () => {
++    it('should throw error if user not found', async () => {
++      mocks.user.get.mockResolvedValue(void 0);
++      await expect(sut.recalculateStorage(authStub.admin, 'not-found')).rejects.toBeInstanceOf(BadRequestException);
++      expect(mocks.user.syncUsage).not.toHaveBeenCalled();
++    });
++
++    it('should recalculate and return storage with no quota', async () => {
++      const user = UserFactory.create({ quotaSizeInBytes: null, quotaUsageInBytes: 500 });
++      mocks.user.get.mockResolvedValue(user);
++      await expect(sut.recalculateStorage(authStub.admin, user.id)).resolves.toEqual({
++        usageInBytes: 500,
++        quotaInBytes: null,
++        usagePercentage: null,
++        status: UserStorageStatus.Ok,
++      });
++      expect(mocks.user.syncUsage).toHaveBeenCalledWith(user.id);
++    });
++
++    it('should recalculate and return storage with quota', async () => {
++      const user = UserFactory.create({ quotaSizeInBytes: 10_000, quotaUsageInBytes: 5000 });
++      mocks.user.get.mockResolvedValue(user);
++      await expect(sut.recalculateStorage(authStub.admin, user.id)).resolves.toMatchObject({
++        usageInBytes: 5000,
++        quotaInBytes: 10_000,
++        usagePercentage: 50,
++        status: UserStorageStatus.Ok,
++      });
++    });
++
++    it('should return exceeded status when usage meets quota', async () => {
++      const user = UserFactory.create({ quotaSizeInBytes: 10_000, quotaUsageInBytes: 10_000 });
++      mocks.user.get.mockResolvedValue(user);
++      await expect(sut.recalculateStorage(authStub.admin, user.id)).resolves.toMatchObject({
++        status: UserStorageStatus.Exceeded,
++      });
++    });
++
++    it('should return warning status based on config threshold', async () => {
++      mocks.systemMetadata.get.mockResolvedValue({ user: { quotaWarningThreshold: 50 } });
++      const user = UserFactory.create({ quotaSizeInBytes: 10_000, quotaUsageInBytes: 5000 });
++      mocks.user.get.mockResolvedValue(user);
++      await expect(sut.recalculateStorage(authStub.admin, user.id)).resolves.toMatchObject({
++        status: UserStorageStatus.Warning,
++      });
++    });
++  });
+ });
+diff --git a/src/services/user-admin.service.ts b/src/services/user-admin.service.ts
+index 805ec08..e67fad3 100644
+--- a/src/services/user-admin.service.ts
++++ b/src/services/user-admin.service.ts
+@@ -15,9 +15,11 @@ import {
+   UserAdminResponseDto,
+   UserAdminSearchDto,
+   UserAdminUpdateDto,
++  UserStorageResponseDto,
++  computeStorageStatus,
+   mapUserAdmin,
+ } from 'src/dtos/user.dto.js';
+-import { JobName, UserMetadataKey, UserStatus } from 'src/enum.js';
++import { JobName, UserMetadataKey, UserStatus, UserStorageStatus } from 'src/enum.js';
+ import { UserFindOptions } from 'src/repositories/user.repository.js';
+ import { Resource } from 'src/resource-paths.js';
+ import { BaseService } from 'src/services/base.service.js';
+@@ -32,7 +34,13 @@ export class UserAdminService extends BaseService {
+       id: dto.id,
+       withDeleted: dto.withDeleted,
+     });
+-    return users.map((user) => mapUserAdmin(user));
++    const config = await this.getConfig({ withCache: true });
++    const threshold = config.user.quotaWarningThreshold;
++    const result = users.map((user) => mapUserAdmin(user, threshold));
++    if (dto.storageStatus !== undefined) {
++      return result.filter((user) => user.storageStatus === dto.storageStatus);
++    }
++    return result;
+   }
+ 
+   async create(dto: UserAdminCreateDto): Promise<UserAdminResponseDto> {
+@@ -54,12 +62,13 @@ export class UserAdminService extends BaseService {
+       password: userDto.password,
+     });
+ 
+-    return mapUserAdmin(user);
++    return mapUserAdmin(user, config.user.quotaWarningThreshold);
+   }
+ 
+   async get(auth: AuthDto, id: string): Promise<UserAdminResponseDto> {
+     const user = await this.findOrFail(id, { withDeleted: true });
+-    return mapUserAdmin(user);
++    const config = await this.getConfig({ withCache: true });
++    return mapUserAdmin(user, config.user.quotaWarningThreshold);
+   }
+ 
+   async update(auth: AuthDto, id: string, dto: UserAdminUpdateDto): Promise<UserAdminResponseDto> {
+@@ -102,8 +111,8 @@ export class UserAdminService extends BaseService {
+ 
+     const updatedUser = await this.userRepository.update(id, { ...dto, updatedAt: new Date() });
+     await this.sendUserUpdate(id);
+-
+-    return mapUserAdmin(updatedUser);
++    const config = await this.getConfig({ withCache: true });
++    return mapUserAdmin(updatedUser, config.user.quotaWarningThreshold);
+   }
+ 
+   async delete(auth: AuthDto, id: string, dto: UserAdminDeleteDto): Promise<UserAdminResponseDto> {
+@@ -128,7 +137,8 @@ export class UserAdminService extends BaseService {
+       await this.jobRepository.queue({ name: JobName.UserDelete, data: { id: user.id, force } });
+     }
+ 
+-    return mapUserAdmin(user);
++    const config = await this.getConfig({ withCache: true });
++    return mapUserAdmin(user, config.user.quotaWarningThreshold);
+   }
+ 
+   async restore(auth: AuthDto, id: string): Promise<UserAdminResponseDto> {
+@@ -142,7 +152,27 @@ export class UserAdminService extends BaseService {
+       changed: [Resource.albums()],
+     });
+     await this.eventRepository.emit('UserRestore', user);
+-    return mapUserAdmin(user);
++    const config = await this.getConfig({ withCache: true });
++    return mapUserAdmin(user, config.user.quotaWarningThreshold);
++  }
++
++  async recalculateStorage(auth: AuthDto, id: string): Promise<UserStorageResponseDto> {
++    await this.findOrFail(id, {});
++    await this.userRepository.syncUsage(id);
++    const user = await this.userRepository.get(id, {});
++    if (!user) {
++      throw new BadRequestException('User not found');
++    }
++    const usageInBytes = user.quotaUsageInBytes;
++    const quotaInBytes = user.quotaSizeInBytes;
++    if (quotaInBytes === null) {
++      return { usageInBytes, quotaInBytes: null, usagePercentage: null, status: UserStorageStatus.Ok };
++    }
++    const config = await this.getConfig({ withCache: true });
++    const threshold = config.user.quotaWarningThreshold;
++    const status = computeStorageStatus(usageInBytes, quotaInBytes, threshold);
++    const usagePercentage = Math.round((usageInBytes / quotaInBytes) * 1000) / 10;
++    return { usageInBytes, quotaInBytes, usagePercentage, status };
+   }
+ 
+   async getCalendarHeatmap(auth: AuthDto, id: string, dto: CalendarHeatmapDto): Promise<CalendarHeatmapResponseDto> {
+diff --git a/src/services/user.service.ts b/src/services/user.service.ts
+index 68b89d3..9a79fca 100644
+--- a/src/services/user.service.ts
++++ b/src/services/user.service.ts
+@@ -45,8 +45,8 @@ export class UserService extends BaseService {
+     if (!user) {
+       throw new BadRequestException('User not found');
+     }
+-
+-    return mapUserAdmin(user);
++    const config = await this.getConfig({ withCache: true });
++    return mapUserAdmin(user, config.user.quotaWarningThreshold);
+   }
+ 
+   async getMyStorage(auth: AuthDto): Promise<UserStorageResponseDto> {

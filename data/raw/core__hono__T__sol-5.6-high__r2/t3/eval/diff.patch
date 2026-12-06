@@ -1,0 +1,261 @@
+diff --git a/src/helper/conninfo/cache.ts b/src/helper/conninfo/cache.ts
+new file mode 100644
+index 0000000..ed2f4f5
+--- /dev/null
++++ b/src/helper/conninfo/cache.ts
+@@ -0,0 +1,26 @@
++import type { Context } from '../../context'
++import type { ConnInfo, GetConnInfo } from './types'
++
++type GetConnInfoLike = GetConnInfo | ((c: Context) => string)
++
++const connInfoCache = new WeakMap<Context, Map<GetConnInfoLike, ConnInfo | string>>()
++
++export const getCachedConnInfo = (c: Context, getConnInfo: GetConnInfoLike): ConnInfo | string => {
++  if (typeof c !== 'object' || c === null) {
++    return getConnInfo(c)
++  }
++
++  let cache = connInfoCache.get(c)
++  if (!cache) {
++    cache = new Map()
++    connInfoCache.set(c, cache)
++  }
++
++  if (cache.has(getConnInfo)) {
++    return cache.get(getConnInfo) as ConnInfo | string
++  }
++
++  const connInfo = getConnInfo(c)
++  cache.set(getConnInfo, connInfo)
++  return connInfo
++}
+diff --git a/src/middleware/ip-restriction/index.ts b/src/middleware/ip-restriction/index.ts
+index af1cada..710800b 100644
+--- a/src/middleware/ip-restriction/index.ts
++++ b/src/middleware/ip-restriction/index.ts
+@@ -5,6 +5,7 @@
+ 
+ import type { Context, MiddlewareHandler } from '../..'
+ import type { AddressType, GetConnInfo } from '../../helper/conninfo'
++import { getCachedConnInfo } from '../../helper/conninfo/cache'
+ import { HTTPException } from '../../http-exception'
+ import { buildIPMatcher } from '../../utils/ip-matcher'
+ import type { IPRule } from '../../utils/ip-matcher'
+@@ -100,7 +101,7 @@ export const ipRestriction = (
+     })
+ 
+   return async function ipRestriction(c, next) {
+-    const connInfo = getIP(c)
++    const connInfo = getCachedConnInfo(c, getIP)
+     const addr = typeof connInfo === 'string' ? connInfo : connInfo.remote.address
+     if (!addr) {
+       throw blockError(c)
+diff --git a/src/middleware/rate-limiter/index.test.ts b/src/middleware/rate-limiter/index.test.ts
+index db4e785..d1683a1 100644
+--- a/src/middleware/rate-limiter/index.test.ts
++++ b/src/middleware/rate-limiter/index.test.ts
+@@ -3,6 +3,7 @@ import type { RateLimitInfo, RateLimitStore } from '.'
+ import type { Context } from '../../context'
+ import type { AddressType } from '../../helper/conninfo'
+ import { Hono } from '../../hono'
++import { ipRestriction } from '../ip-restriction'
+ 
+ const options = {
+   limit: 2,
+@@ -79,6 +80,45 @@ describe('Rate Limiter Middleware', () => {
+     expect((await app.request('/', { headers: { 'x-client': '192.0.2.1' } })).status).toBe(429)
+   })
+ 
++  it.each([
++    ['IPv4 and IPv4-mapped IPv6', ['198.51.100.4', '::ffff:198.51.100.4']],
++    [
++      'equivalent IPv6 spellings',
++      ['2001:db8::1', '2001:DB8::1', '2001:0db8:0:0:0:0:0:1', '2001:db8:0::0001'],
++    ],
++  ])('uses one default key for %s', async (_description, addresses) => {
++    const app = new Hono()
++    app.use(
++      rateLimiter({
++        limit: 1,
++        windowMs: 60_000,
++        getConnInfo: (c) => c.req.header('x-client')!,
++      })
++    )
++    app.get('/', (c) => c.text('allowed'))
++
++    expect((await app.request('/', { headers: { 'x-client': addresses[0] } })).status).toBe(200)
++    for (const address of addresses.slice(1)) {
++      expect((await app.request('/', { headers: { 'x-client': address } })).status).toBe(429)
++    }
++  })
++
++  it('does not canonicalize keys returned by keyGenerator', async () => {
++    const app = new Hono()
++    app.use(
++      rateLimiter({
++        limit: 1,
++        windowMs: 60_000,
++        keyGenerator: (c) => c.req.header('x-client')!,
++      })
++    )
++    app.get('/', (c) => c.text('allowed'))
++
++    expect((await app.request('/', { headers: { 'x-client': '1.2.3.4' } })).status).toBe(200)
++    expect((await app.request('/', { headers: { 'x-client': '::ffff:1.2.3.4' } })).status).toBe(200)
++    expect((await app.request('/', { headers: { 'x-client': '1.2.3.4' } })).status).toBe(429)
++  })
++
+   it('uses a runtime getConnInfo adapter for the default key', async () => {
+     const increment = vi.fn(() => ({ count: 1, resetAt: Date.now() + 60_000 }))
+     const app = new Hono()
+@@ -321,4 +361,74 @@ describe('Rate Limiter Middleware', () => {
+     expect(response.headers.get('X-Custom')).toBe('kept')
+     expect(response.headers.get('RateLimit-Limit')).toBe('2')
+   })
++
++  describe('connection info caching', () => {
++    const addRoute = (app: Hono): void => {
++      app.get('/', (c) => c.text('allowed'))
++    }
++
++    it('looks up shared connection info once for an allowed request', async () => {
++      const getConnInfo = vi.fn(() => '192.0.2.1')
++      const app = new Hono()
++      app.use(ipRestriction(getConnInfo, { allowList: ['*'] }))
++      app.use(rateLimiter({ limit: 1, windowMs: 60_000, getConnInfo }))
++      app.use(rateLimiter({ limit: 1, windowMs: 60_000, getConnInfo }))
++      addRoute(app)
++
++      expect((await app.request('/')).status).toBe(200)
++      expect(getConnInfo).toHaveBeenCalledOnce()
++    })
++
++    it('looks up shared connection info once for a limited request', async () => {
++      const getConnInfo = vi.fn(() => '192.0.2.1')
++      const app = new Hono()
++      app.use(ipRestriction(getConnInfo, { allowList: ['*'] }))
++      app.use(rateLimiter({ limit: 1, windowMs: 60_000, getConnInfo }))
++      app.use(rateLimiter({ limit: 1, windowMs: 60_000, getConnInfo }))
++      addRoute(app)
++
++      expect((await app.request('/')).status).toBe(200)
++      getConnInfo.mockClear()
++      expect((await app.request('/')).status).toBe(429)
++      expect(getConnInfo).toHaveBeenCalledOnce()
++    })
++
++    it('looks up shared connection info once for an allow-listed request', async () => {
++      const getConnInfo = vi.fn(() => '192.0.2.1')
++      const app = new Hono()
++      app.use(ipRestriction(getConnInfo, { allowList: ['*'] }))
++      app.use(rateLimiter({ limit: 1, windowMs: 60_000, getConnInfo, allowList: ['192.0.2.1'] }))
++      app.use(rateLimiter({ limit: 1, windowMs: 60_000, getConnInfo, allowList: ['192.0.2.1'] }))
++      addRoute(app)
++
++      expect((await app.request('/')).status).toBe(200)
++      expect(getConnInfo).toHaveBeenCalledOnce()
++    })
++
++    it('looks up shared connection info once for a forbidden request', async () => {
++      const getConnInfo = vi.fn(() => '192.0.2.1')
++      const app = new Hono()
++      app.use(rateLimiter({ limit: 1, windowMs: 60_000, getConnInfo }))
++      app.use(ipRestriction(getConnInfo, { denyList: ['*'] }))
++      app.use(rateLimiter({ limit: 1, windowMs: 60_000, getConnInfo }))
++      addRoute(app)
++
++      expect((await app.request('/')).status).toBe(403)
++      expect(getConnInfo).toHaveBeenCalledOnce()
++    })
++
++    it('caches different connection info functions independently', async () => {
++      const firstGetConnInfo = vi.fn(() => '192.0.2.1')
++      const secondGetConnInfo = vi.fn(() => '192.0.2.1')
++      const app = new Hono()
++      app.use(ipRestriction(firstGetConnInfo, { allowList: ['*'] }))
++      app.use(rateLimiter({ limit: 1, windowMs: 60_000, getConnInfo: secondGetConnInfo }))
++      app.use(rateLimiter({ limit: 1, windowMs: 60_000, getConnInfo: secondGetConnInfo }))
++      addRoute(app)
++
++      expect((await app.request('/')).status).toBe(200)
++      expect(firstGetConnInfo).toHaveBeenCalledOnce()
++      expect(secondGetConnInfo).toHaveBeenCalledOnce()
++    })
++  })
+ })
+diff --git a/src/middleware/rate-limiter/index.ts b/src/middleware/rate-limiter/index.ts
+index 508985e..8016320 100644
+--- a/src/middleware/rate-limiter/index.ts
++++ b/src/middleware/rate-limiter/index.ts
+@@ -5,9 +5,19 @@
+ 
+ import type { Context } from '../../context'
+ import type { AddressType, GetConnInfo } from '../../helper/conninfo'
++import { getCachedConnInfo } from '../../helper/conninfo/cache'
+ import type { MiddlewareHandler } from '../../types'
+ import { buildIPMatcher } from '../../utils/ip-matcher'
+-import { distinctRemoteAddr } from '../../utils/ipaddr'
++import {
++  convertIPv4BinaryToString,
++  convertIPv4MappedIPv6ToIPv4,
++  convertIPv6BinaryToString,
++  convertIPv6ToBinary,
++  distinctRemoteAddr,
++  INVALID_IP_ADDRESS_ERROR_CODE,
++  isIPv4MappedIPv6,
++} from '../../utils/ipaddr'
++import type { InvalidIPAddressError } from '../../utils/ipaddr'
+ 
+ export interface RateLimitStore {
+   /**
+@@ -76,6 +86,31 @@ const setRateLimitHeaders = (c: Context, info: RateLimitInfo, limited: boolean):
+   }
+ }
+ 
++const canonicalizeClientAddress = (addr: string): string => {
++  if (distinctRemoteAddr(addr) !== 'IPv6') {
++    return addr
++  }
++
++  try {
++    const binaryAddr = convertIPv6ToBinary(addr)
++    if (isIPv4MappedIPv6(binaryAddr)) {
++      return convertIPv4BinaryToString(convertIPv4MappedIPv6ToIPv4(binaryAddr))
++    }
++
++    const zoneIndex = addr.indexOf('%')
++    const zone = zoneIndex === -1 ? '' : addr.slice(zoneIndex)
++    return `${convertIPv6BinaryToString(binaryAddr)}${zone}`
++  } catch (e) {
++    if (
++      e instanceof TypeError &&
++      (e as InvalidIPAddressError).code === INVALID_IP_ADDRESS_ERROR_CODE
++    ) {
++      return addr
++    }
++    throw e
++  }
++}
++
+ /**
+  * Rate Limiter Middleware for Hono.
+  *
+@@ -115,7 +150,7 @@ export const rateLimiter = (options: RateLimiterOptions): MiddlewareHandler => {
+         }
+       | undefined
+     if (!keyGenerator || hasAllowList) {
+-      const connInfo = getConnInfo!(c)
++      const connInfo = getCachedConnInfo(c, getConnInfo!)
+       const addr = typeof connInfo === 'string' ? connInfo : connInfo.remote.address
+       if (!addr) {
+         throw new TypeError('getConnInfo must return a client address')
+@@ -129,7 +164,7 @@ export const rateLimiter = (options: RateLimiterOptions): MiddlewareHandler => {
+       }
+     }
+ 
+-    const key = keyGenerator ? await keyGenerator(c) : remote!.addr
++    const key = keyGenerator ? await keyGenerator(c) : canonicalizeClientAddress(remote!.addr)
+     const { count, resetAt } = await store.increment(key, windowMs)
+     const info: RateLimitInfo = {
+       limit,

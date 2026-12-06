@@ -1,0 +1,203 @@
+diff --git a/src/modules/scheduling/application/use-cases/find-available-technicians.ts b/src/modules/scheduling/application/use-cases/find-available-technicians.ts
+index d10ec87..b679be1 100644
+--- a/src/modules/scheduling/application/use-cases/find-available-technicians.ts
++++ b/src/modules/scheduling/application/use-cases/find-available-technicians.ts
+@@ -1,10 +1,6 @@
+-import type { DateRange } from '../../../../shared/kernel/date-range.js';
+-import type { EntityId } from '../../../../shared/kernel/ids.js';
+ import { ok, type Result } from '../../../../shared/kernel/result.js';
+-import { findClash } from '../../domain/appointment.js';
+ import { parsePeriod } from '../../domain/period.js';
+ import type { Skill } from '../../domain/skill.js';
+-import type { Technician } from '../../domain/technician.js';
+ import type { TechnicianDto } from '../dto/technician.dto.js';
+ import { toTechnicianDto } from '../dto/technician.mapper.js';
+ import type { AppointmentRepository } from '../ports/appointment-repository.js';
+@@ -38,17 +34,18 @@ export class FindAvailableTechnicians {
+     const technicians = await this.technicians.findAll({ skill: input.skill, active: true });
+     const candidates = technicians.filter((technician) => technician.checkCanTake(input.skill, period.value).ok);
+ 
+-    const available: Technician[] = [];
+-    for (const technician of candidates) {
+-      if (!(await this.hasClash(technician.id, period.value))) {
+-        available.push(technician);
+-      }
++    if (candidates.length === 0) {
++      return ok([]);
+     }
+-    return ok(available.map(toTechnicianDto));
+-  }
+ 
+-  private async hasClash(technicianId: EntityId, period: DateRange): Promise<boolean> {
+     const appointments = await this.appointments.findAll();
+-    return findClash(appointments, technicianId, period) !== undefined;
++    const busyTechnicianIds = new Set<string>();
++    for (const appointment of appointments) {
++      if (appointment.isBooked && appointment.clashesWith(period.value)) {
++        busyTechnicianIds.add(appointment.technicianId);
++      }
++    }
++
++    return ok(candidates.filter((technician) => !busyTechnicianIds.has(technician.id)).map(toTechnicianDto));
+   }
+ }
+diff --git a/test/integration/scheduling.test.ts b/test/integration/scheduling.test.ts
+index b9426bd..6e4fec8 100644
+--- a/test/integration/scheduling.test.ts
++++ b/test/integration/scheduling.test.ts
+@@ -361,6 +361,25 @@ describe('scheduling HTTP API', () => {
+       expect(response.json<TechnicianDto[]>()).toEqual([free]);
+     });
+ 
++    it('reflects bookings and cancellations made after an earlier lookup', async () => {
++      const { customer, technician } = await createCustomerAndTechnician();
++      const url =
++        '/technicians/available?skill=electrical&start=2026-03-03T10:30:00Z&end=2026-03-03T11:30:00Z';
++
++      const beforeBooking = await app.inject({ method: 'GET', url });
++      const appointment = await bookAppointment(
++        app,
++        bookingInput({ technicianId: technician.id, customerId: customer.id }),
++      );
++      const afterBooking = await app.inject({ method: 'GET', url });
++      await app.inject({ method: 'POST', url: `/appointments/${appointment.id}/cancel` });
++      const afterCancellation = await app.inject({ method: 'GET', url });
++
++      expect(beforeBooking.json<TechnicianDto[]>()).toEqual([technician]);
++      expect(afterBooking.json<TechnicianDto[]>()).toEqual([]);
++      expect(afterCancellation.json<TechnicianDto[]>()).toEqual([technician]);
++    });
++
+     it('answers 400 without a skill', async () => {
+       const response = await app.inject({
+         method: 'GET',
+diff --git a/test/performance/scheduling-availability.test.ts b/test/performance/scheduling-availability.test.ts
+new file mode 100644
+index 0000000..8e4b5dc
+--- /dev/null
++++ b/test/performance/scheduling-availability.test.ts
+@@ -0,0 +1,102 @@
++import type { FastifyInstance } from 'fastify';
++
++import { bookingInput, weekdayShifts } from '../support/builders/scheduling.js';
++import { createCustomer } from '../support/http/customers.js';
++import { bookAppointment, createTechnician, setAvailability } from '../support/http/scheduling.js';
++import { buildTestApp } from '../support/test-app.js';
++
++const TECHNICIAN_COUNT = 300;
++const APPOINTMENT_COUNT = 3_000;
++const WARM_UP_REQUESTS = 5;
++const MEASURED_REQUESTS = 20;
++
++function weekdaysInPlanningHorizon(): string[] {
++  const weekdays: string[] = [];
++  const start = new Date('2026-03-02T00:00:00.000Z');
++
++  for (let dayOffset = 0; dayOffset < 28; dayOffset += 1) {
++    const date = new Date(start);
++    date.setUTCDate(start.getUTCDate() + dayOffset);
++    if (date.getUTCDay() !== 0 && date.getUTCDay() !== 6) {
++      weekdays.push(date.toISOString().slice(0, 10));
++    }
++  }
++
++  return weekdays;
++}
++
++describe('technician availability performance', () => {
++  let app: FastifyInstance;
++
++  beforeAll(async () => {
++    ({ app } = buildTestApp());
++    const customer = await createCustomer(app);
++    const technicians = await Promise.all(
++      Array.from({ length: TECHNICIAN_COUNT }, (_, index) =>
++        createTechnician(app, {
++          name: `Technician ${index.toString().padStart(3, '0')}`,
++          skills: ['electrical'],
++        }),
++      ),
++    );
++    await Promise.all(
++      technicians.map((technician) =>
++        setAvailability(app, technician.id, weekdayShifts('07:00', '17:00')),
++      ),
++    );
++
++    const weekdays = weekdaysInPlanningHorizon();
++    const appointmentsPerTechnician = APPOINTMENT_COUNT / TECHNICIAN_COUNT;
++    const bookings = [];
++    for (const [technicianIndex, technician] of technicians.entries()) {
++      for (let appointmentIndex = 0; appointmentIndex < appointmentsPerTechnician; appointmentIndex += 1) {
++        const date = weekdays[(technicianIndex + appointmentIndex * 2) % weekdays.length];
++        bookings.push(
++          bookAppointment(
++            app,
++            bookingInput({
++              technicianId: technician.id,
++              customerId: customer.id,
++              workOrderRef: `WO-${technicianIndex}-${appointmentIndex}`,
++              start: `${date}T07:00:00.000Z`,
++              end: `${date}T09:00:00.000Z`,
++            }),
++          ),
++        );
++      }
++    }
++    await Promise.all(bookings);
++  }, 60_000);
++
++  afterAll(async () => {
++    await app.close();
++  });
++
++  it('responds in under 50 ms at the median for the dispatch-board workload', async () => {
++    const weekdays = weekdaysInPlanningHorizon();
++    const durations: number[] = [];
++
++    for (let requestIndex = 0; requestIndex < WARM_UP_REQUESTS + MEASURED_REQUESTS; requestIndex += 1) {
++      const date = weekdays[requestIndex % weekdays.length];
++      const startHour = 7 + 2 * Math.floor(requestIndex / weekdays.length);
++      const endHour = startHour + 2;
++      const start = `${date}T${startHour.toString().padStart(2, '0')}:00:00.000Z`;
++      const end = `${date}T${endHour.toString().padStart(2, '0')}:00:00.000Z`;
++      const startedAt = performance.now();
++      const response = await app.inject({
++        method: 'GET',
++        url: `/technicians/available?skill=electrical&start=${start}&end=${end}`,
++      });
++      const elapsed = performance.now() - startedAt;
++
++      expect(response.statusCode).toBe(200);
++      if (requestIndex >= WARM_UP_REQUESTS) {
++        durations.push(elapsed);
++      }
++    }
++
++    durations.sort((left, right) => left - right);
++    const median = (durations[9] + durations[10]) / 2;
++    expect(median).toBeLessThan(50);
++  });
++});
+diff --git a/test/unit/scheduling/use-cases/find-available-technicians.test.ts b/test/unit/scheduling/use-cases/find-available-technicians.test.ts
+index 3247b40..828f310 100644
+--- a/test/unit/scheduling/use-cases/find-available-technicians.test.ts
++++ b/test/unit/scheduling/use-cases/find-available-technicians.test.ts
+@@ -21,7 +21,8 @@ async function setup() {
+ 
+ describe('FindAvailableTechnicians', () => {
+   it('returns active technicians with the skill who are on shift and free', async () => {
+-    const { findAvailableTechnicians } = await setup();
++    const { findAvailableTechnicians, appointments } = await setup();
++    const appointmentRead = vi.spyOn(appointments, 'findAll');
+ 
+     const technicians = expectOk(
+       await findAvailableTechnicians.execute({
+@@ -34,6 +35,7 @@ describe('FindAvailableTechnicians', () => {
+     expect(technicians).toEqual([
+       { id: 't-1', name: 'Mara Lindqvist', skills: ['electrical', 'general'], active: true },
+     ]);
++    expect(appointmentRead).toHaveBeenCalledOnce();
+   });
+ 
+   it('includes technicians whose appointments are at other times', async () => {

@@ -1,0 +1,647 @@
+diff --git a/src/controllers/asset-media.controller.ts b/src/controllers/asset-media.controller.ts
+index fbc16b8..dc623c7 100644
+--- a/src/controllers/asset-media.controller.ts
++++ b/src/controllers/asset-media.controller.ts
+@@ -21,6 +21,7 @@ import {
+   AssetBulkUploadCheckResponseDto,
+   AssetMediaResponseDto,
+   AssetMediaStatus,
++  AssetUploadQuotaExceededResponseDto,
+ } from 'src/dtos/asset-media-response.dto.js';
+ import {
+   AssetBulkUploadCheckDto,
+@@ -68,6 +69,11 @@ export class AssetMediaController {
+     description: 'Asset uploaded successfully',
+     type: AssetMediaResponseDto,
+   })
++  @ApiResponse({
++    status: 413,
++    description: 'Upload would exceed the storage quota',
++    type: AssetUploadQuotaExceededResponseDto,
++  })
+   @Endpoint({
+     summary: 'Upload asset',
+     description: 'Uploads a new asset to the server.',
+diff --git a/src/dtos/asset-media-response.dto.ts b/src/dtos/asset-media-response.dto.ts
+index efef356..c9359f6 100644
+--- a/src/dtos/asset-media-response.dto.ts
++++ b/src/dtos/asset-media-response.dto.ts
+@@ -40,6 +40,12 @@ export class AssetMediaResponseDto extends createZodDto({
+   id: z.uuidv4().describe('Asset media ID'),
+ }) {}
+ 
++export class AssetUploadQuotaExceededResponseDto extends createZodDto({
++  message: z.literal('Storage quota exceeded'),
++  usageInBytes: z.int().nonnegative().describe('Total size of the user’s uploaded originals before this upload'),
++  quotaInBytes: z.int().nonnegative().describe('Storage quota in bytes'),
++}) {}
++
+ export class AssetBulkUploadCheckResponseDto extends createZodDto({
+   results: z.array(AssetBulkUploadCheckResultSchema).describe('Upload check results'),
+ }) {}
+diff --git a/src/repositories/asset.repository.ts b/src/repositories/asset.repository.ts
+index 1707ed2..73b55c9 100644
+--- a/src/repositories/asset.repository.ts
++++ b/src/repositories/asset.repository.ts
+@@ -36,6 +36,7 @@ import { AssetTable } from 'src/schema/tables/asset.table.js';
+ import {
+   anyUuid,
+   asUuid,
++  getUploadUsage,
+   hasPeople,
+   inSharedAlbum,
+   removeUndefinedKeys,
+@@ -55,6 +56,15 @@ import {
+   withTags,
+ } from 'src/utils/database.js';
+ 
++export class UploadQuotaExceededError extends Error {
++  constructor(
++    readonly usageInBytes: number,
++    readonly quotaInBytes: number,
++  ) {
++    super('Storage quota exceeded');
++  }
++}
++
+ export type AssetStats = Record<AssetType, number>;
+ 
+ export interface BoundingBox {
+@@ -451,6 +461,31 @@ export class AssetRepository {
+     return this.db.insertInto('asset').values(asset).returningAll().executeTakeFirstOrThrow();
+   }
+ 
++  createUpload(asset: Insertable<AssetTable>, fileSizeInByte: number) {
++    return this.db.transaction().execute(async (tx) => {
++      const owner = await tx
++        .selectFrom('user')
++        .select('quotaSizeInBytes')
++        .where('id', '=', asUuid(asset.ownerId))
++        .where('quotaSizeInBytes', 'is not', null)
++        .$narrowType<{ quotaSizeInBytes: NotNull }>()
++        .forNoKeyUpdate()
++        .executeTakeFirst();
++
++      const created = await tx.insertInto('asset').values(asset).returningAll().executeTakeFirstOrThrow();
++      if (owner) {
++        const { quotaSizeInBytes: quotaInBytes } = owner;
++        const { usage: usageInBytes } = await getUploadUsage(tx, asUuid(asset.ownerId)).executeTakeFirstOrThrow();
++        if (usageInBytes + fileSizeInByte > quotaInBytes) {
++          throw new UploadQuotaExceededError(usageInBytes, quotaInBytes);
++        }
++      }
++
++      await tx.insertInto('asset_exif').values({ assetId: created.id, fileSizeInByte }).execute();
++      return created;
++    });
++  }
++
+   @ChunkedArray({ chunkSize: 4000 })
+   async createAll(assets: Insertable<AssetTable>[]) {
+     if (assets.length === 0) {
+diff --git a/src/repositories/user.repository.ts b/src/repositories/user.repository.ts
+index 82c73fc..fa486be 100644
+--- a/src/repositories/user.repository.ts
++++ b/src/repositories/user.repository.ts
+@@ -9,7 +9,7 @@ import { AssetType, AssetVisibility, UserStatus } from 'src/enum.js';
+ import { DB } from 'src/schema/index.js';
+ import { UserTable } from 'src/schema/tables/user.table.js';
+ import type { UserMetadata, UserMetadataItem } from 'src/types.js';
+-import { asUuid } from 'src/utils/database.js';
++import { asUuid, getUploadUsage } from 'src/utils/database.js';
+ 
+ export interface UserListFilter {
+   id?: string;
+@@ -323,13 +323,7 @@ export class UserRepository {
+     const query = this.db
+       .updateTable('user')
+       .set({
+-        quotaUsageInBytes: (eb) =>
+-          eb
+-            .selectFrom('asset')
+-            .leftJoin('asset_exif', 'asset_exif.assetId', 'asset.id')
+-            .select((eb) => eb.fn.coalesce(eb.fn.sum<number>('asset_exif.fileSizeInByte'), eb.lit(0)).as('usage'))
+-            .where('asset.libraryId', 'is', null)
+-            .where('asset.ownerId', '=', eb.ref('user.id')),
++        quotaUsageInBytes: (eb) => getUploadUsage(this.db, eb.ref('user.id')),
+         updatedAt: new Date(),
+       })
+       .where('user.deletedAt', 'is', null);
+diff --git a/src/services/asset-media.service.spec.ts b/src/services/asset-media.service.spec.ts
+index a9ff26f..4154f5d 100644
+--- a/src/services/asset-media.service.spec.ts
++++ b/src/services/asset-media.service.spec.ts
+@@ -11,6 +11,7 @@ import { MapAsset } from 'src/dtos/asset-response.dto.js';
+ import { AssetEditAction } from 'src/dtos/editing.dto.js';
+ import { AssetFileType, AssetType, AssetVisibility, CacheControl, JobName } from 'src/enum.js';
+ import { AuthRequest } from 'src/middleware/auth.guard.js';
++import { UploadQuotaExceededError } from 'src/repositories/asset.repository.js';
+ import { AssetMediaService } from 'src/services/asset-media.service.js';
+ import type { UploadBody } from 'src/types.js';
+ import { ASSET_CHECKSUM_CONSTRAINT } from 'src/utils/database.js';
+@@ -305,39 +306,22 @@ describe(AssetMediaService.name, () => {
+   });
+ 
+   describe('uploadAsset', () => {
+-    it('should throw an error if the quota is exceeded', async () => {
+-      const file = {
+-        uuid: 'random-uuid',
+-        originalPath: 'fake_path/asset_1.jpeg',
+-        mimeType: 'image/jpeg',
+-        checksum: Buffer.from('file hash', 'utf8'),
+-        originalName: 'asset_1.jpeg',
+-        size: 42,
+-      };
+-
+-      mocks.asset.create.mockResolvedValue(assetEntity);
++    it('should report the actual usage and clean up both uploaded files when the quota is exceeded', async () => {
++      mocks.asset.createUpload.mockRejectedValue(new UploadQuotaExceededError(8000, 10_000));
+ 
+       await expect(
+-        sut.uploadAsset(
+-          { ...authStub.admin, user: { ...authStub.admin.user, quotaSizeInBytes: 42, quotaUsageInBytes: 1 } },
+-          createDto,
+-          file,
+-        ),
+-      ).rejects.toBeInstanceOf(BadRequestException);
+-
+-      expect(mocks.asset.create).not.toHaveBeenCalled();
+-      expect(mocks.asset.remove).not.toHaveBeenCalled();
+-      expect(mocks.job.queue).toHaveBeenCalledWith({
++        sut.uploadAsset(authStub.user1, createDto, fileStub.photo, fileStub.photoSidecar),
++      ).rejects.toMatchObject({
++        status: 413,
++        response: { message: 'Storage quota exceeded', usageInBytes: 8000, quotaInBytes: 10_000 },
++      });
++
++      expect(mocks.job.queue).toHaveBeenCalledExactlyOnceWith({
+         name: JobName.FileDelete,
+-        data: { files: [file.originalPath, undefined] },
++        data: { files: [fileStub.photo.originalPath, fileStub.photoSidecar.originalPath] },
+       });
+       expect(mocks.event.emit).not.toHaveBeenCalled();
+-      expect(mocks.user.updateUsage).not.toHaveBeenCalledWith(authStub.user1.user.id, file.size);
+-      expect(mocks.storage.utimes).not.toHaveBeenCalledWith(
+-        file.originalPath,
+-        expect.any(Date),
+-        new Date(createDto.fileModifiedAt),
+-      );
++      expect(mocks.asset.remove).not.toHaveBeenCalled();
+     });
+ 
+     it('should handle a file upload', async () => {
+@@ -350,14 +334,14 @@ describe(AssetMediaService.name, () => {
+         size: 42,
+       };
+ 
+-      mocks.asset.create.mockResolvedValue(assetEntity);
++      mocks.asset.createUpload.mockResolvedValue(assetEntity);
+ 
+       await expect(sut.uploadAsset(authStub.user1, createDto, file)).resolves.toEqual({
+         id: 'id_1',
+         status: AssetMediaStatus.CREATED,
+       });
+ 
+-      expect(mocks.asset.create).toHaveBeenCalled();
++      expect(mocks.asset.createUpload).toHaveBeenCalled();
+       expect(mocks.storage.utimes).toHaveBeenCalledWith(
+         file.originalPath,
+         expect.any(Date),
+@@ -377,7 +361,7 @@ describe(AssetMediaService.name, () => {
+       const error = new Error('unique key violation');
+       (error as any).constraint_name = ASSET_CHECKSUM_CONSTRAINT;
+ 
+-      mocks.asset.create.mockRejectedValue(error);
++      mocks.asset.createUpload.mockRejectedValue(error);
+       mocks.asset.getUploadAssetIdByChecksum.mockResolvedValue(assetEntity.id);
+ 
+       await expect(sut.uploadAsset(authStub.user1, createDto, file)).resolves.toEqual({
+@@ -404,7 +388,7 @@ describe(AssetMediaService.name, () => {
+       const error = new Error('unique key violation');
+       (error as any).constraint_name = ASSET_CHECKSUM_CONSTRAINT;
+ 
+-      mocks.asset.create.mockRejectedValue(error);
++      mocks.asset.createUpload.mockRejectedValue(error);
+ 
+       await expect(sut.uploadAsset(authStub.user1, createDto, file)).rejects.toBeInstanceOf(
+         InternalServerErrorException,
+@@ -424,7 +408,7 @@ describe(AssetMediaService.name, () => {
+       const asset = AssetFactory.create({ livePhotoVideoId: motionAsset.id });
+       mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set([motionAsset.id]));
+       mocks.asset.getById.mockResolvedValueOnce(getForAsset(motionAsset));
+-      mocks.asset.create.mockResolvedValueOnce(asset);
++      mocks.asset.createUpload.mockResolvedValueOnce(asset);
+ 
+       await expect(
+         sut.uploadAsset(authStub.user1, { ...createDto, livePhotoVideoId: motionAsset.id }, fileStub.livePhotoStill),
+@@ -442,7 +426,7 @@ describe(AssetMediaService.name, () => {
+       const asset = AssetFactory.create();
+       mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set([motionAsset.id]));
+       mocks.asset.getById.mockResolvedValueOnce(getForAsset(motionAsset));
+-      mocks.asset.create.mockResolvedValueOnce(asset);
++      mocks.asset.createUpload.mockResolvedValueOnce(asset);
+ 
+       await expect(
+         sut.uploadAsset(authStub.user1, { ...createDto, livePhotoVideoId: motionAsset.id }, fileStub.livePhotoStill),
+@@ -465,7 +449,7 @@ describe(AssetMediaService.name, () => {
+       mocks.access.asset.checkSharedLinkAccess.mockResolvedValue(new Set([motionAsset.id]));
+       mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set([motionAsset.id]));
+       mocks.asset.getById.mockResolvedValueOnce(getForAsset(motionAsset));
+-      mocks.asset.create.mockResolvedValueOnce(asset);
++      mocks.asset.createUpload.mockResolvedValueOnce(asset);
+       mocks.sharedLink.addAssets.mockResolvedValue([]);
+ 
+       await expect(
+@@ -482,7 +466,10 @@ describe(AssetMediaService.name, () => {
+       expect(mocks.access.asset.checkOwnerAccess).toHaveBeenCalledWith(auth.user.id, new Set([motionAsset.id]), false);
+       expect(mocks.asset.getById).toHaveBeenCalledWith(motionAsset.id);
+       expect(mocks.asset.update).toHaveBeenCalledWith({ id: motionAsset.id, visibility: AssetVisibility.Hidden });
+-      expect(mocks.asset.create).toHaveBeenCalledWith(expect.objectContaining({ livePhotoVideoId: motionAsset.id }));
++      expect(mocks.asset.createUpload).toHaveBeenCalledWith(
++        expect.objectContaining({ livePhotoVideoId: motionAsset.id }),
++        fileStub.livePhotoStill.size,
++      );
+     });
+ 
+     it('should not link a live photo video that is not in the shared link', async () => {
+@@ -497,7 +484,7 @@ describe(AssetMediaService.name, () => {
+ 
+       expect(mocks.asset.getById).not.toHaveBeenCalled();
+       expect(mocks.asset.update).not.toHaveBeenCalled();
+-      expect(mocks.asset.create).not.toHaveBeenCalled();
++      expect(mocks.asset.createUpload).not.toHaveBeenCalled();
+     });
+ 
+     it('should not link a live photo video in the shared link that is owned by another user', async () => {
+@@ -512,13 +499,13 @@ describe(AssetMediaService.name, () => {
+ 
+       expect(mocks.asset.getById).not.toHaveBeenCalled();
+       expect(mocks.asset.update).not.toHaveBeenCalled();
+-      expect(mocks.asset.create).not.toHaveBeenCalled();
++      expect(mocks.asset.createUpload).not.toHaveBeenCalled();
+     });
+ 
+     it('should handle a sidecar file', async () => {
+       const asset = AssetFactory.from().file({ type: AssetFileType.Sidecar }).build();
+       mocks.asset.getById.mockResolvedValueOnce(getForAsset(asset));
+-      mocks.asset.create.mockResolvedValueOnce(asset);
++      mocks.asset.createUpload.mockResolvedValueOnce(asset);
+ 
+       await expect(sut.uploadAsset(authStub.user1, createDto, fileStub.photo, fileStub.photoSidecar)).resolves.toEqual({
+         status: AssetMediaStatus.CREATED,
+diff --git a/src/services/asset-media.service.ts b/src/services/asset-media.service.ts
+index 4e039f9..ebf9d9b 100644
+--- a/src/services/asset-media.service.ts
++++ b/src/services/asset-media.service.ts
+@@ -1,4 +1,10 @@
+-import { BadRequestException, Injectable, InternalServerErrorException, NotFoundException } from '@nestjs/common';
++import {
++  BadRequestException,
++  Injectable,
++  InternalServerErrorException,
++  NotFoundException,
++  PayloadTooLargeException,
++} from '@nestjs/common';
+ import sanitize from 'sanitize-filename';
+ import { StorageCore } from 'src/cores/storage.core.js';
+ import { Asset, AuthSharedLink } from 'src/database.js';
+@@ -28,10 +34,11 @@ import {
+   StorageFolder,
+ } from 'src/enum.js';
+ import { AuthRequest } from 'src/middleware/auth.guard.js';
++import { UploadQuotaExceededError } from 'src/repositories/asset.repository.js';
+ import { BaseService } from 'src/services/base.service.js';
+ import type { UploadFile, UploadRequest } from 'src/types.js';
+ import { requireUploadAccess } from 'src/utils/access.js';
+-import { asUploadRequest, onBeforeLink } from 'src/utils/asset.util.js';
++import { asUploadRequest, getLivePhotoVideo, hideLivePhotoVideo } from 'src/utils/asset.util.js';
+ import { isAssetChecksumConstraint } from 'src/utils/database.js';
+ import {
+   ImmichFileResponse,
+@@ -135,6 +142,8 @@ export class AssetMediaService extends BaseService {
+     file: UploadFile,
+     sidecarFile?: UploadFile,
+   ): Promise<AssetMediaResponseDto> {
++    const linkRepositories = { asset: this.assetRepository, event: this.eventRepository };
++    let livePhotoVideo: Asset | undefined;
+     let asset: Asset | undefined;
+     try {
+       await this.requireAccess({
+@@ -144,8 +153,6 @@ export class AssetMediaService extends BaseService {
+         ids: [auth.user.id],
+       });
+ 
+-      this.requireQuota(auth, file.size);
+-
+       if (dto.livePhotoVideoId) {
+         if (auth.sharedLink) {
+           const ids = new Set([dto.livePhotoVideoId]);
+@@ -160,31 +167,35 @@ export class AssetMediaService extends BaseService {
+         } else {
+           await this.requireAccess({ auth, permission: Permission.AssetUpdate, ids: [dto.livePhotoVideoId] });
+         }
+-        await onBeforeLink(
+-          { asset: this.assetRepository, event: this.eventRepository },
+-          { userId: auth.user.id, livePhotoVideoId: dto.livePhotoVideoId },
+-        );
++        livePhotoVideo = await getLivePhotoVideo(this.assetRepository, dto.livePhotoVideoId);
+       }
+ 
+-      asset = await this.assetRepository.create({
+-        ownerId: auth.user.id,
+-        libraryId: null,
+-
+-        checksum: file.checksum,
+-        checksumAlgorithm: ChecksumAlgorithm.sha1File,
+-        originalPath: file.originalPath,
+-
+-        fileCreatedAt: dto.fileCreatedAt,
+-        fileModifiedAt: dto.fileModifiedAt,
+-        localDateTime: dto.fileCreatedAt,
+-
+-        type: mimeTypes.assetType(file.originalPath),
+-        isFavorite: dto.isFavorite,
+-        duration: dto.duration || null,
+-        visibility: dto.visibility ?? AssetVisibility.Timeline,
+-        livePhotoVideoId: dto.livePhotoVideoId,
+-        originalFileName: dto.filename || file.originalName,
+-      });
++      asset = await this.assetRepository.createUpload(
++        {
++          ownerId: auth.user.id,
++          libraryId: null,
++
++          checksum: file.checksum,
++          checksumAlgorithm: ChecksumAlgorithm.sha1File,
++          originalPath: file.originalPath,
++
++          fileCreatedAt: dto.fileCreatedAt,
++          fileModifiedAt: dto.fileModifiedAt,
++          localDateTime: dto.fileCreatedAt,
++
++          type: mimeTypes.assetType(file.originalPath),
++          isFavorite: dto.isFavorite,
++          duration: dto.duration || null,
++          visibility: dto.visibility ?? AssetVisibility.Timeline,
++          livePhotoVideoId: dto.livePhotoVideoId,
++          originalFileName: dto.filename || file.originalName,
++        },
++        file.size,
++      );
++
++      if (livePhotoVideo) {
++        await hideLivePhotoVideo(linkRepositories, auth.user.id, livePhotoVideo);
++      }
+ 
+       if (dto.metadata?.length) {
+         await this.assetRepository.upsertMetadata(asset.id, dto.metadata);
+@@ -199,10 +210,6 @@ export class AssetMediaService extends BaseService {
+         await this.storageRepository.utimes(sidecarFile.originalPath, new Date(), new Date(dto.fileModifiedAt));
+       }
+       await this.storageRepository.utimes(file.originalPath, new Date(), new Date(dto.fileModifiedAt));
+-      await this.assetRepository.upsertExif({
+-        exif: { assetId: asset.id, fileSizeInByte: file.size },
+-        lockedPropertiesBehavior: 'override',
+-      });
+ 
+       await this.jobRepository.queue({ name: JobName.AssetExtractMetadata, data: { id: asset.id, source: 'upload' } });
+ 
+@@ -220,6 +227,11 @@ export class AssetMediaService extends BaseService {
+         data: { files: [file.originalPath, sidecarFile?.originalPath] },
+       });
+ 
++      if (error instanceof UploadQuotaExceededError) {
++        const { message, usageInBytes, quotaInBytes } = error;
++        throw new PayloadTooLargeException({ message, usageInBytes, quotaInBytes });
++      }
++
+       // handle duplicates with a success response
+       if (isAssetChecksumConstraint(error)) {
+         const duplicateId = await this.assetRepository.getUploadAssetIdByChecksum(auth.user.id, file.checksum);
+@@ -228,6 +240,10 @@ export class AssetMediaService extends BaseService {
+           throw new InternalServerErrorException();
+         }
+ 
++        if (livePhotoVideo) {
++          await hideLivePhotoVideo(linkRepositories, auth.user.id, livePhotoVideo);
++        }
++
+         if (auth.sharedLink) {
+           await this.addToSharedLink(auth.sharedLink, duplicateId);
+         }
+@@ -366,10 +382,4 @@ export class AssetMediaService extends BaseService {
+       recipientIds: userIds,
+     });
+   }
+-
+-  private requireQuota(auth: AuthDto, size: number) {
+-    if (auth.user.quotaSizeInBytes !== null && auth.user.quotaSizeInBytes < auth.user.quotaUsageInBytes + size) {
+-      throw new BadRequestException('Quota has been exceeded!');
+-    }
+-  }
+ }
+diff --git a/src/services/asset.service.ts b/src/services/asset.service.ts
+index ce1834a..00e45d7 100644
+--- a/src/services/asset.service.ts
++++ b/src/services/asset.service.ts
+@@ -45,9 +45,10 @@ import { requireElevatedPermission } from 'src/utils/access.js';
+ import {
+   getAssetFiles,
+   getDimensions,
++  getLivePhotoVideo,
++  hideLivePhotoVideo,
+   isPanorama,
+   onAfterUnlink,
+-  onBeforeLink,
+   onBeforeUnlink,
+ } from 'src/utils/asset.util.js';
+ import { updateLockedColumns } from 'src/utils/database.js';
+@@ -94,7 +95,8 @@ export class AssetService extends BaseService {
+     let previousMotion: { id: string } | null = null;
+     if (rest.livePhotoVideoId) {
+       await this.requireAccess({ auth, permission: Permission.AssetUpdate, ids: [rest.livePhotoVideoId] });
+-      await onBeforeLink(repos, { userId: auth.user.id, livePhotoVideoId: rest.livePhotoVideoId });
++      const video = await getLivePhotoVideo(this.assetRepository, rest.livePhotoVideoId);
++      await hideLivePhotoVideo(repos, auth.user.id, video);
+     } else if (rest.livePhotoVideoId === null) {
+       const asset = await this.findOrFail(id);
+       if (asset.livePhotoVideoId) {
+diff --git a/src/utils/asset.util.ts b/src/utils/asset.util.ts
+index 71306ab..cf7d439 100644
+--- a/src/utils/asset.util.ts
++++ b/src/utils/asset.util.ts
+@@ -1,6 +1,6 @@
+ import { BadRequestException } from '@nestjs/common';
+ import { StorageCore } from 'src/cores/storage.core.js';
+-import { AssetFile } from 'src/database.js';
++import { Asset, AssetFile } from 'src/database.js';
+ import { BulkIdErrorReason, BulkIdResponseDto } from 'src/dtos/asset-ids.response.dto.js';
+ import { UploadFieldName } from 'src/dtos/asset-media.dto.js';
+ import { AuthDto } from 'src/dtos/auth.dto.js';
+@@ -142,10 +142,7 @@ export const getMyPartnerIds = async ({ userId, repository, timelineEnabled }: P
+ 
+ export type AssetHookRepositories = { asset: AssetRepository; event: EventRepository };
+ 
+-export const onBeforeLink = async (
+-  { asset: assetRepository, event: eventRepository }: AssetHookRepositories,
+-  { userId, livePhotoVideoId }: { userId: string; livePhotoVideoId: string },
+-) => {
++export const getLivePhotoVideo = async (assetRepository: AssetRepository, livePhotoVideoId: string) => {
+   const motionAsset = await assetRepository.getById(livePhotoVideoId);
+   if (!motionAsset) {
+     throw new BadRequestException('Live photo video not found');
+@@ -154,11 +151,19 @@ export const onBeforeLink = async (
+     throw new BadRequestException('Live photo video must be a video');
+   }
+ 
++  return motionAsset;
++};
++
++export const hideLivePhotoVideo = async (
++  { asset: assetRepository, event: eventRepository }: AssetHookRepositories,
++  userId: string,
++  motionAsset: Asset,
++) => {
+   if (motionAsset.visibility !== AssetVisibility.Timeline) {
+     return;
+   }
+ 
+-  await assetRepository.update({ id: livePhotoVideoId, visibility: AssetVisibility.Hidden });
++  await assetRepository.update({ id: motionAsset.id, visibility: AssetVisibility.Hidden });
+   await eventRepository.emit('AssetHide', { assetId: motionAsset.id, userId });
+ };
+ 
+diff --git a/src/utils/database.ts b/src/utils/database.ts
+index 7608d75..ca7f3ca 100644
+--- a/src/utils/database.ts
++++ b/src/utils/database.ts
+@@ -88,6 +88,14 @@ export const asUuid = (id: string | Expression<string>) => sql<string>`${id}::uu
+ 
+ export const anyUuid = (ids: string[]) => sql<string>`any(${`{${ids}}`}::uuid[])`;
+ 
++export const getUploadUsage = (db: Kysely<DB>, ownerId: Expression<string>) =>
++  db
++    .selectFrom('asset')
++    .leftJoin('asset_exif', 'asset_exif.assetId', 'asset.id')
++    .select((eb) => eb.fn.coalesce(eb.fn.sum<number>('asset_exif.fileSizeInByte'), eb.lit(0)).as('usage'))
++    .where('asset.libraryId', 'is', null)
++    .where('asset.ownerId', '=', ownerId);
++
+ export const removeUndefinedKeys = <T extends object>(update: T, template: unknown) => {
+   for (const key in update) {
+     if ((template as T)[key] === undefined) {
+diff --git a/test/medium/specs/services/asset-media.service.spec.ts b/test/medium/specs/services/asset-media.service.spec.ts
+index 977d9ef..83c5645 100644
+--- a/test/medium/specs/services/asset-media.service.spec.ts
++++ b/test/medium/specs/services/asset-media.service.spec.ts
+@@ -46,7 +46,7 @@ describe(AssetService.name, () => {
+ 
+       const fileSizeInByte = 12_345;
+ 
+-      const { user } = await ctx.newUser();
++      const { user } = await ctx.newUser({ quotaUsageInBytes: 900_000 });
+       const { asset } = await ctx.newAsset({ ownerId: user.id });
+       await ctx.newExif({ assetId: asset.id, fileSizeInByte });
+       const auth = factory.auth({ user: { id: user.id } });
+@@ -72,6 +72,62 @@ describe(AssetService.name, () => {
+       });
+     });
+ 
++    it('rejects uploads using the total size of owned originals, including trashed assets', async () => {
++      const { sut, ctx } = setup();
++      ctx.getMock(JobRepository).queue.mockResolvedValue();
++      const { result: user } = await ctx.newUser({ quotaSizeInBytes: 10_000, quotaUsageInBytes: 100 });
++      const { asset } = await ctx.newAsset({ ownerId: user.id });
++      await ctx.newExif({ assetId: asset.id, fileSizeInByte: 5000 });
++      const { asset: trashed } = await ctx.newAsset({ ownerId: user.id, deletedAt: new Date() });
++      await ctx.newExif({ assetId: trashed.id, fileSizeInByte: 3000 });
++
++      const auth = factory.auth({ user });
++      const dto = { fileModifiedAt: new Date(), fileCreatedAt: new Date(), assetData: Buffer.from('data') };
++      const file = mediumFactory.uploadFile({ size: 2001 });
++
++      await expect(sut.uploadAsset(auth, dto, file)).rejects.toMatchObject({
++        status: 413,
++        response: { message: 'Storage quota exceeded', usageInBytes: 8000, quotaInBytes: 10_000 },
++      });
++      await expect(
++        ctx.get(AssetRepository).getUploadAssetIdByChecksum(user.id, file.checksum),
++      ).resolves.toBeUndefined();
++      await expect(ctx.get(UserRepository).get(user.id, {})).resolves.toMatchObject({ quotaUsageInBytes: 100 });
++    });
++
++    it('accepts one simultaneous upload at the exact limit and treats its retry as a duplicate', async () => {
++      const { sut, ctx } = setup();
++      ctx.getMock(StorageRepository).utimes.mockResolvedValue();
++      ctx.getMock(EventRepository).emit.mockResolvedValue();
++      ctx.getMock(JobRepository).queue.mockResolvedValue();
++      const { result: user } = await ctx.newUser({ quotaSizeInBytes: 1000, quotaUsageInBytes: 9000 });
++      const auth = factory.auth({ user });
++      const dto = { fileModifiedAt: new Date(), fileCreatedAt: new Date(), assetData: Buffer.from('data') };
++      const files = [mediumFactory.uploadFile({ size: 1000 }), mediumFactory.uploadFile({ size: 1000 })];
++
++      const results = await Promise.allSettled(files.map((file) => sut.uploadAsset(auth, dto, file)));
++      expect(results).toEqual(
++        expect.arrayContaining([
++          { status: 'fulfilled', value: { status: AssetMediaStatus.CREATED, id: expect.any(String) } },
++          {
++            status: 'rejected',
++            reason: expect.objectContaining({
++              status: 413,
++              response: { message: 'Storage quota exceeded', usageInBytes: 1000, quotaInBytes: 1000 },
++            }),
++          },
++        ]),
++      );
++
++      const index = results.findIndex((result) => result.status === 'fulfilled');
++      const id = await ctx.get(AssetRepository).getUploadAssetIdByChecksum(user.id, files[index].checksum);
++      await expect(sut.uploadAsset(auth, dto, files[index])).resolves.toEqual({
++        id,
++        status: AssetMediaStatus.DUPLICATE,
++      });
++      expect(ctx.getMock(EventRepository).emit).toHaveBeenCalledTimes(1);
++    });
++
+     it('should work with an empty metadata list', async () => {
+       const { sut, ctx } = setup();
+ 
+@@ -148,7 +204,7 @@ describe(AssetService.name, () => {
+ 
+       const sharedLinkRepo = ctx.get(SharedLinkRepository);
+ 
+-      const { user } = await ctx.newUser();
++      const { result: user } = await ctx.newUser({ quotaSizeInBytes: 1000 });
+       const { asset } = await ctx.newAsset({ ownerId: user.id });
+       await ctx.newExif({ assetId: asset.id, fileSizeInByte: 12_345 });
+ 
+@@ -162,7 +218,7 @@ describe(AssetService.name, () => {
+         assetIds: [asset.id],
+       });
+ 
+-      const auth = factory.auth({ user: { id: user.id }, sharedLink });
++      const auth = factory.auth({ user, sharedLink });
+       const uploadDto = {
+         fileModifiedAt: new Date(),
+         fileCreatedAt: new Date(),
+@@ -170,7 +226,7 @@ describe(AssetService.name, () => {
+       };
+ 
+       const response = await sut.uploadAsset(auth, uploadDto, mediumFactory.uploadFile({ checksum: asset.checksum }));
+-      expect(response).toEqual({ id: expect.any(String), status: AssetMediaStatus.DUPLICATE });
++      expect(response).toEqual({ id: asset.id, status: AssetMediaStatus.DUPLICATE });
+ 
+       const update = await sharedLinkRepo.get(user.id, sharedLink.id);
+       const assets = update!.assets;
+diff --git a/test/repositories/asset.repository.mock.ts b/test/repositories/asset.repository.mock.ts
+index 58d75fe..bacc899 100644
+--- a/test/repositories/asset.repository.mock.ts
++++ b/test/repositories/asset.repository.mock.ts
+@@ -5,6 +5,7 @@ import type { RepositoryInterface } from 'src/types.js';
+ export const newAssetRepositoryMock = (): Mocked<RepositoryInterface<AssetRepository>> => {
+   return {
+     create: vitest.fn(),
++    createUpload: vitest.fn(),
+     createAll: vitest.fn(),
+     upsertExif: vitest.fn(),
+     updateAllExif: vitest.fn(),

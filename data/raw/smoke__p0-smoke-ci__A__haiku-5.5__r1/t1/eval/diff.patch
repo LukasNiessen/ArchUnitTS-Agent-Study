@@ -1,0 +1,183 @@
+diff --git a/src/app/order-service.ts b/src/app/order-service.ts
+index 26cfec6..8b76350 100644
+--- a/src/app/order-service.ts
++++ b/src/app/order-service.ts
+@@ -1,4 +1,4 @@
+-import { createOrder, type Order } from '../domain/order.js';
++import { createOrder, percentOfCents, type Order } from '../domain/order.js';
+ import type { PriceCatalog } from './ports.js';
+ 
+ export interface OrderItem {
+@@ -9,7 +9,7 @@ export interface OrderItem {
+ export class OrderService {
+   constructor(private readonly catalog: PriceCatalog) {}
+ 
+-  placeOrder(items: readonly OrderItem[]): Order {
++  placeOrder(items: readonly OrderItem[], discountCode?: string): Order {
+     const lines = items.map((item) => {
+       const unitPriceCents = this.catalog.unitPriceCents(item.sku);
+       if (unitPriceCents === undefined) {
+@@ -17,6 +17,16 @@ export class OrderService {
+       }
+       return { sku: item.sku, quantity: item.quantity, unitPriceCents };
+     });
+-    return createOrder(lines);
++
++    let discountCents = 0;
++    if (discountCode !== undefined) {
++      const percent = this.catalog.discountPercent(discountCode);
++      if (percent === undefined) {
++        throw new Error(`UNKNOWN_DISCOUNT_CODE: ${discountCode}`);
++      }
++      const subtotalCents = lines.reduce((sum, l) => sum + l.quantity * l.unitPriceCents, 0);
++      discountCents = percentOfCents(subtotalCents, percent);
++    }
++    return createOrder(lines, discountCents);
+   }
+ }
+diff --git a/src/app/ports.ts b/src/app/ports.ts
+index cf5ac04..9ac1837 100644
+--- a/src/app/ports.ts
++++ b/src/app/ports.ts
+@@ -1,3 +1,4 @@
+ export interface PriceCatalog {
+   unitPriceCents(sku: string): number | undefined;
++  discountPercent(code: string): number | undefined;
+ }
+diff --git a/src/domain/order.ts b/src/domain/order.ts
+index 544b19b..92083f4 100644
+--- a/src/domain/order.ts
++++ b/src/domain/order.ts
+@@ -7,15 +7,30 @@ export interface OrderLine {
+ export interface Order {
+   readonly lines: readonly OrderLine[];
+   readonly subtotalCents: number;
++  readonly discountCents: number;
+   readonly totalCents: number;
+ }
+ 
+-export function createOrder(lines: readonly OrderLine[]): Order {
++/**
++ * The percentage of `cents`, rounded to whole cents, half up.
++ * Uses integer arithmetic so no floating-point error creeps in
++ * (e.g. 10% of 1505 = 150.5 -> 151).
++ */
++export function percentOfCents(cents: number, percent: number): number {
++  return Math.floor((cents * percent + 50) / 100);
++}
++
++export function createOrder(lines: readonly OrderLine[], discountCents = 0): Order {
+   for (const line of lines) {
+     if (!Number.isInteger(line.quantity) || line.quantity <= 0) {
+       throw new Error(`INVALID_QUANTITY: ${line.sku}`);
+     }
+   }
+   const subtotalCents = lines.reduce((sum, l) => sum + l.quantity * l.unitPriceCents, 0);
+-  return { lines, subtotalCents, totalCents: subtotalCents };
++  return {
++    lines,
++    subtotalCents,
++    discountCents,
++    totalCents: subtotalCents - discountCents,
++  };
+ }
+diff --git a/src/infra/in-memory-price-catalog.ts b/src/infra/in-memory-price-catalog.ts
+index 17b5252..2e2bca5 100644
+--- a/src/infra/in-memory-price-catalog.ts
++++ b/src/infra/in-memory-price-catalog.ts
+@@ -2,12 +2,24 @@ import type { PriceCatalog } from '../app/ports.js';
+ 
+ export class InMemoryPriceCatalog implements PriceCatalog {
+   private readonly prices = new Map<string, number>();
++  private readonly discountCodes = new Map<string, number>();
+ 
+   setPrice(sku: string, unitPriceCents: number): void {
+     this.prices.set(sku, unitPriceCents);
+   }
+ 
++  addDiscountCode(code: string, percent: number): void {
++    if (!Number.isInteger(percent) || percent < 1 || percent > 100) {
++      throw new Error(`INVALID_DISCOUNT_PERCENT: ${percent}`);
++    }
++    this.discountCodes.set(code, percent);
++  }
++
+   unitPriceCents(sku: string): number | undefined {
+     return this.prices.get(sku);
+   }
++
++  discountPercent(code: string): number | undefined {
++    return this.discountCodes.get(code);
++  }
+ }
+diff --git a/test/order.test.ts b/test/order.test.ts
+index e770b25..55807aa 100644
+--- a/test/order.test.ts
++++ b/test/order.test.ts
+@@ -15,3 +15,66 @@ describe('placing orders', () => {
+     expect(() => orders.placeOrder([{ sku: 'X', quantity: 1 }])).toThrow('UNKNOWN_SKU');
+   });
+ });
++
++describe('discount codes', () => {
++  it('has no discount without a code', () => {
++    const { catalog, orders } = createShop();
++    catalog.setPrice('A', 1505);
++    const order = orders.placeOrder([{ sku: 'A', quantity: 1 }]);
++    expect(order.discountCents).toBe(0);
++    expect(order.totalCents).toBe(1505);
++  });
++
++  it('applies the percentage to the whole order', () => {
++    const { catalog, orders } = createShop();
++    catalog.setPrice('A', 1000);
++    catalog.setPrice('B', 500);
++    catalog.addDiscountCode('SAVE25', 25);
++    const order = orders.placeOrder([{ sku: 'A', quantity: 1 }, { sku: 'B', quantity: 1 }], 'SAVE25');
++    expect(order.subtotalCents).toBe(1500);
++    expect(order.discountCents).toBe(375);
++    expect(order.totalCents).toBe(1125);
++  });
++
++  it('rounds the discount half up to whole cents', () => {
++    const { catalog, orders } = createShop();
++    catalog.setPrice('A', 1505);
++    catalog.addDiscountCode('TEN', 10);
++    const order = orders.placeOrder([{ sku: 'A', quantity: 1 }], 'TEN');
++    expect(order.discountCents).toBe(151);
++    expect(order.totalCents).toBe(1354);
++  });
++
++  it('rounds exact halves up and below-half down', () => {
++    const { catalog, orders } = createShop();
++    catalog.setPrice('A', 1);
++    catalog.addDiscountCode('HALF', 50);
++    catalog.addDiscountCode('SMALL', 1);
++    expect(orders.placeOrder([{ sku: 'A', quantity: 1 }], 'HALF').discountCents).toBe(1);
++    expect(orders.placeOrder([{ sku: 'A', quantity: 1 }], 'SMALL').discountCents).toBe(0);
++  });
++
++  it('allows 100% off', () => {
++    const { catalog, orders } = createShop();
++    catalog.setPrice('A', 999);
++    catalog.addDiscountCode('FREE', 100);
++    const order = orders.placeOrder([{ sku: 'A', quantity: 1 }], 'FREE');
++    expect(order.discountCents).toBe(999);
++    expect(order.totalCents).toBe(0);
++  });
++
++  it('rejects unknown codes', () => {
++    const { catalog, orders } = createShop();
++    catalog.setPrice('A', 100);
++    expect(() => orders.placeOrder([{ sku: 'A', quantity: 1 }], 'NOPE')).toThrow(
++      'UNKNOWN_DISCOUNT_CODE',
++    );
++  });
++
++  it('rejects percentages outside 1–100', () => {
++    const { catalog } = createShop();
++    expect(() => catalog.addDiscountCode('Z', 0)).toThrow('INVALID_DISCOUNT_PERCENT');
++    expect(() => catalog.addDiscountCode('Z', 101)).toThrow('INVALID_DISCOUNT_PERCENT');
++    expect(() => catalog.addDiscountCode('Z', 10.5)).toThrow('INVALID_DISCOUNT_PERCENT');
++  });
++});

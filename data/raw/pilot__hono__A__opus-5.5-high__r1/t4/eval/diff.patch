@@ -1,0 +1,341 @@
+diff --git a/src/middleware/rate-limiter/index.test.ts b/src/middleware/rate-limiter/index.test.ts
+index b22a550..71c79e2 100644
+--- a/src/middleware/rate-limiter/index.test.ts
++++ b/src/middleware/rate-limiter/index.test.ts
+@@ -334,8 +334,225 @@ describe('Rate Limiter Middleware', () => {
+       const res = await request(app)
+       expect(res.status).toBe(429)
+       expect(res.headers.get('RateLimit-Remaining')).toBe('0')
+-      expect(res.headers.get('RateLimit-Reset')).toBe('0')
+-      expect(res.headers.get('Retry-After')).toBe('0')
++      expect(res.headers.get('RateLimit-Reset')).toBe('1')
++      expect(res.headers.get('Retry-After')).toBe('1')
++    })
++  })
++
++  describe('Reset rounding', () => {
++    it.each([
++      [1200, 2],
++      [1000, 1],
++      [400, 1],
++      [1, 1],
++      [0.001, 1],
++      [0, 1],
++      [-1, 1],
++      [59_000.5, 60],
++      [60_000, 60],
++    ])('Should report %s ms left as %s seconds', async (msLeft, seconds) => {
++      const store: RateLimitStore = {
++        increment: () => ({ count: 2, resetAt: Date.now() + msLeft }),
++      }
++      const onLimited = vi.fn((c: Context, _info: RateLimitInfo) => c.text('limited', 429))
++      const { app } = createApp({ limit: 2, store, onLimited })
++      let res = await request(app)
++      expect(res.status).toBe(200)
++      expect(res.headers.get('RateLimit-Reset')).toBe(String(seconds))
++      expect((await res.json()).reset).toBe(seconds)
++
++      const limited = createApp({ limit: 1, store, onLimited })
++      res = await request(limited.app)
++      expect(res.status).toBe(429)
++      expect(res.headers.get('RateLimit-Reset')).toBe(String(seconds))
++      expect(res.headers.get('Retry-After')).toBe(String(seconds))
++      expect(onLimited.mock.calls[0][1]).toEqual({ limit: 1, remaining: 0, reset: seconds })
++    })
++
++    it('Should never send 0 near the end of a window of the default store', async () => {
++      const { app } = createApp({ limit: 1 })
++      await request(app)
++      vi.advanceTimersByTime(59_999)
++      const res = await request(app)
++      expect(res.status).toBe(429)
++      expect(res.headers.get('RateLimit-Reset')).toBe('1')
++      expect(res.headers.get('Retry-After')).toBe('1')
++
++      vi.advanceTimersByTime(1)
++      const next = await request(app)
++      expect(next.status).toBe(200)
++      expect(next.headers.get('RateLimit-Reset')).toBe('60')
++    })
++
++    it('Should round partial seconds up with the default store', async () => {
++      const { app } = createApp({ limit: 1 })
++      await request(app)
++      vi.advanceTimersByTime(58_800)
++      const res = await request(app)
++      expect(res.headers.get('RateLimit-Reset')).toBe('2')
++      expect(res.headers.get('Retry-After')).toBe('2')
++    })
++  })
++
++  describe('Store errors', () => {
++    const storeError = new Error('store unavailable')
++    const failingStores: [string, () => RateLimitStore][] = [
++      [
++        'throws',
++        () => ({
++          increment: () => {
++            throw storeError
++          },
++        }),
++      ],
++      ['rejects', () => ({ increment: () => Promise.reject(storeError) })],
++    ]
++
++    it.each(failingStores)(
++      'Should fail open when the store %s',
++      async (_, makeStore) => {
++        const { app, handler } = createApp({ limit: 1, store: makeStore() })
++        for (let i = 0; i < 3; i++) {
++          const res = await request(app)
++          expect(res.status).toBe(200)
++          expect(res.headers.get('RateLimit-Limit')).toBeNull()
++          expect(res.headers.get('RateLimit-Remaining')).toBeNull()
++          expect(res.headers.get('RateLimit-Reset')).toBeNull()
++          expect(res.headers.get('Retry-After')).toBeNull()
++        }
++        expect(handler).toHaveBeenCalledTimes(3)
++      }
++    )
++
++    it('Should leave c.get("rateLimit") undefined when the store fails', async () => {
++      const app = new Hono()
++      app.use(
++        rateLimiter({
++          limit: 1,
++          windowMs: 1000,
++          keyGenerator: () => 'k',
++          store: { increment: () => Promise.reject(storeError) },
++        })
++      )
++      app.get('/', (c) => c.text(String(c.get('rateLimit'))))
++      const res = await app.request('/')
++      expect(res.status).toBe(200)
++      expect(await res.text()).toBe('undefined')
++    })
++
++    it.each(failingStores)(
++      'Should call onStoreError once with the error and context when the store %s',
++      async (_, makeStore) => {
++        const onStoreError = vi.fn()
++        const { app, handler } = createApp({ store: makeStore(), onStoreError })
++        const res = await request(app)
++        expect(res.status).toBe(200)
++        expect(handler).toHaveBeenCalledTimes(1)
++        expect(onStoreError).toHaveBeenCalledTimes(1)
++        expect(onStoreError.mock.calls[0][0]).toBe(storeError)
++        expect(onStoreError.mock.calls[0][1].req.path).toBe('/')
++        expect(res.headers.get('RateLimit-Limit')).toBeNull()
++      }
++    )
++
++    it('Should pass non-Error rejection values as they are', async () => {
++      const onStoreError = vi.fn()
++      const { app } = createApp({
++        store: { increment: () => Promise.reject(undefined) },
++        onStoreError,
++      })
++      const res = await request(app)
++      expect(res.status).toBe(200)
++      expect(onStoreError).toHaveBeenCalledTimes(1)
++      expect(onStoreError.mock.calls[0][0]).toBeUndefined()
++    })
++
++    it('Should send the response returned by onStoreError as it is', async () => {
++      const { app, handler } = createApp({
++        store: { increment: () => Promise.reject(storeError) },
++        onStoreError: (_, c) => c.text('unavailable', 503),
++      })
++      const res = await request(app)
++      expect(res.status).toBe(503)
++      expect(await res.text()).toBe('unavailable')
++      expect(res.headers.get('RateLimit-Limit')).toBeNull()
++      expect(res.headers.get('RateLimit-Remaining')).toBeNull()
++      expect(res.headers.get('RateLimit-Reset')).toBeNull()
++      expect(res.headers.get('Retry-After')).toBeNull()
++      expect(handler).not.toHaveBeenCalled()
++    })
++
++    it('Should support async onStoreError', async () => {
++      const { app, handler } = createApp({
++        store: {
++          increment: () => {
++            throw storeError
++          },
++        },
++        onStoreError: async () => new Response('closed', { status: 503 }),
++      })
++      const res = await request(app)
++      expect(res.status).toBe(503)
++      expect(await res.text()).toBe('closed')
++      expect(handler).not.toHaveBeenCalled()
++
++      const open = createApp({
++        store: { increment: () => Promise.reject(storeError) },
++        onStoreError: async () => {},
++      })
++      const openRes = await request(open.app)
++      expect(openRes.status).toBe(200)
++      expect(open.handler).toHaveBeenCalledTimes(1)
++    })
++
++    it('Should not call onStoreError when the store works', async () => {
++      const onStoreError = vi.fn()
++      const { app } = createApp({ onStoreError })
++      await request(app)
++      expect(onStoreError).not.toHaveBeenCalled()
++    })
++
++    it('Should not catch errors of the handler', async () => {
++      const onStoreError = vi.fn()
++      const app = new Hono()
++      app.use(rateLimiter({ limit: 1, windowMs: 1000, keyGenerator: () => 'k', onStoreError }))
++      app.get('/', () => {
++        throw new Error('boom')
++      })
++      const res = await app.request('/')
++      expect(res.status).toBe(500)
++      expect(onStoreError).not.toHaveBeenCalled()
++    })
++
++    it('Should count requests again when the store recovers', async () => {
++      let down = true
++      let count = 0
++      const store: RateLimitStore = {
++        increment: async () => {
++          if (down) {
++            throw storeError
++          }
++          return { count: ++count, resetAt: Date.now() + 10_000 }
++        },
++      }
++      const onStoreError = vi.fn()
++      const { app } = createApp({ limit: 1, store, onStoreError })
++      expect((await request(app)).status).toBe(200)
++      expect((await request(app)).status).toBe(200)
++      expect(onStoreError).toHaveBeenCalledTimes(2)
++
++      down = false
++      const res = await request(app)
++      expect(res.status).toBe(200)
++      expect(await res.json()).toEqual({ limit: 1, remaining: 0, reset: 10 })
++      expect(res.headers.get('RateLimit-Limit')).toBe('1')
++      expect(res.headers.get('RateLimit-Remaining')).toBe('0')
++      expect(res.headers.get('RateLimit-Reset')).toBe('10')
++
++      const limited = await request(app)
++      expect(limited.status).toBe(429)
++      expect(limited.headers.get('Retry-After')).toBe('10')
++      expect(onStoreError).toHaveBeenCalledTimes(2)
+     })
+   })
+ 
+@@ -761,6 +978,20 @@ describe('Rate Limiter Middleware', () => {
+       ).toThrow(TypeError)
+     })
+ 
++    it('Should throw a TypeError if onStoreError is not a function', () => {
++      expect(() =>
++        rateLimiter({
++          limit: 1,
++          windowMs: 1000,
++          keyGenerator,
++          onStoreError: 'x' as unknown as () => void,
++        })
++      ).toThrow(TypeError)
++      expect(() =>
++        rateLimiter({ limit: 1, windowMs: 1000, keyGenerator, onStoreError: undefined })
++      ).not.toThrow()
++    })
++
+     it('Should accept getConnInfo without keyGenerator', () => {
+       expect(() =>
+         rateLimiter({ limit: 1, windowMs: 1000, getConnInfo: () => '::1' })
+diff --git a/src/middleware/rate-limiter/index.ts b/src/middleware/rate-limiter/index.ts
+index 4512774..eaac86c 100644
+--- a/src/middleware/rate-limiter/index.ts
++++ b/src/middleware/rate-limiter/index.ts
+@@ -40,7 +40,7 @@ export interface RateLimitInfo {
+   limit: number
+   /** `limit` minus the count, but never below 0. */
+   remaining: number
+-  /** Seconds from now until the current window ends. */
++  /** Whole seconds from now until the current window ends, rounded up and never less than 1. */
+   reset: number
+ }
+ 
+@@ -87,6 +87,13 @@ export interface RateLimiterOptions {
+   skip?: (c: Context) => boolean | Promise<boolean>
+   /** Builds the response for a limited request. Defaults to `429 Too Many Requests`. */
+   onLimited?: (c: Context, info: RateLimitInfo) => Response | Promise<Response>
++  /**
++   * Called when the store's `increment` throws or rejects, with the error as thrown and the request's context.
++   * By default (and when this returns nothing) the request fails open: it is not limited and continues
++   * without rate-limit headers, and `c.get('rateLimit')` is `undefined`. Return a `Response` to send it
++   * as it is instead (e.g. to fail closed).
++   */
++  onStoreError?: (error: unknown, c: Context) => void | Response | Promise<void | Response>
+ }
+ 
+ type WindowEntry = { count: number; resetAt: number }
+@@ -275,9 +282,10 @@ const buildAllowMatcher = (rules: RateLimitAllowRule[]): AllowMatcher => {
+  * @param {RateLimitStore} [options.store] - Where the counters are kept. Defaults to an in-memory store.
+  * @param {(c: Context) => boolean | Promise<boolean>} [options.skip] - Skips counting and limiting for a request.
+  * @param {(c: Context, info: RateLimitInfo) => Response | Promise<Response>} [options.onLimited] - Builds the response for a limited request.
++ * @param {(error: unknown, c: Context) => void | Response | Promise<void | Response>} [options.onStoreError] - Called when the store fails. Requests fail open unless it returns a `Response`.
+  * @returns {MiddlewareHandler} The middleware handler function.
+- * @throws {TypeError} If `limit` or `windowMs` is not a positive integer, if neither `keyGenerator` nor
+- * `getConnInfo` is given, if `allowList` is given without `getConnInfo`, or if an `allowList` entry is invalid.
++ * @throws {TypeError} If `limit` or `windowMs` is not a positive integer, if `keyGenerator`, `getConnInfo`
++ * or `onStoreError` is given but not a function, if neither `keyGenerator` nor `getConnInfo` is given, if `allowList` is given without `getConnInfo`, or if an `allowList` entry is invalid.
+  *
+  * @example
+  * ```ts
+@@ -311,7 +319,8 @@ const buildAllowMatcher = (rules: RateLimitAllowRule[]): AllowMatcher => {
+ export const rateLimiter = (
+   options: RateLimiterOptions
+ ): MiddlewareHandler<{ Variables: RateLimitVariables }> => {
+-  const { limit, windowMs, keyGenerator, getConnInfo, allowList, skip, onLimited } = options ?? {}
++  const { limit, windowMs, keyGenerator, getConnInfo, allowList, skip, onLimited, onStoreError } =
++    options ?? {}
+   if (!isPositiveInteger(limit)) {
+     throw new TypeError(`rateLimiter: "limit" must be a positive integer, got ${String(limit)}`)
+   }
+@@ -326,6 +335,9 @@ export const rateLimiter = (
+   if (getConnInfo !== undefined && typeof getConnInfo !== 'function') {
+     throw new TypeError('rateLimiter: "getConnInfo" must be a function')
+   }
++  if (onStoreError !== undefined && typeof onStoreError !== 'function') {
++    throw new TypeError('rateLimiter: "onStoreError" must be a function')
++  }
+   if (!keyGenerator && !getConnInfo) {
+     throw new TypeError('rateLimiter: either "keyGenerator" or "getConnInfo" must be given')
+   }
+@@ -356,12 +368,25 @@ export const rateLimiter = (
+     }
+ 
+     const key = keyGenerator ? await keyGenerator(c) : canonicalAddr(remote!.addr)
+-    const { count, resetAt } = await store.increment(key, windowMs)
++    let result: { count: number; resetAt: number }
++    try {
++      result = await store.increment(key, windowMs)
++    } catch (error) {
++      // Fail open: an unavailable store must not take the application down with it.
++      const res = onStoreError ? await onStoreError(error, c) : undefined
++      if (res instanceof Response) {
++        return res
++      }
++      await next()
++      return
++    }
++    const { count, resetAt } = result
+ 
+     const info: RateLimitInfo = {
+       limit,
+       remaining: Math.max(0, limit - count),
+-      reset: Math.max(0, Math.ceil((resetAt - Date.now()) / 1000)),
++      // Whole seconds, rounded up and never 0, so that clients do not retry immediately.
++      reset: Math.max(1, Math.ceil((resetAt - Date.now()) / 1000)),
+     }
+     c.set('rateLimit', info)
+ 

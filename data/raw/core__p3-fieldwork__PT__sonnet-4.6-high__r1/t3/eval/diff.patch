@@ -1,0 +1,125 @@
+diff --git a/src/modules/scheduling/application/use-cases/find-available-technicians.ts b/src/modules/scheduling/application/use-cases/find-available-technicians.ts
+index d10ec87..532fff4 100644
+--- a/src/modules/scheduling/application/use-cases/find-available-technicians.ts
++++ b/src/modules/scheduling/application/use-cases/find-available-technicians.ts
+@@ -1,10 +1,7 @@
+-import type { DateRange } from '../../../../shared/kernel/date-range.js';
+-import type { EntityId } from '../../../../shared/kernel/ids.js';
+ import { ok, type Result } from '../../../../shared/kernel/result.js';
+ import { findClash } from '../../domain/appointment.js';
+ import { parsePeriod } from '../../domain/period.js';
+ import type { Skill } from '../../domain/skill.js';
+-import type { Technician } from '../../domain/technician.js';
+ import type { TechnicianDto } from '../dto/technician.dto.js';
+ import { toTechnicianDto } from '../dto/technician.mapper.js';
+ import type { AppointmentRepository } from '../ports/appointment-repository.js';
+@@ -38,17 +35,10 @@ export class FindAvailableTechnicians {
+     const technicians = await this.technicians.findAll({ skill: input.skill, active: true });
+     const candidates = technicians.filter((technician) => technician.checkCanTake(input.skill, period.value).ok);
+ 
+-    const available: Technician[] = [];
+-    for (const technician of candidates) {
+-      if (!(await this.hasClash(technician.id, period.value))) {
+-        available.push(technician);
+-      }
+-    }
+-    return ok(available.map(toTechnicianDto));
+-  }
+-
+-  private async hasClash(technicianId: EntityId, period: DateRange): Promise<boolean> {
+     const appointments = await this.appointments.findAll();
+-    return findClash(appointments, technicianId, period) !== undefined;
++    const available = candidates.filter(
++      (technician) => findClash(appointments, technician.id, period.value) === undefined,
++    );
++    return ok(available.map(toTechnicianDto));
+   }
+ }
+diff --git a/test/unit/scheduling/use-cases/find-available-technicians-perf.test.ts b/test/unit/scheduling/use-cases/find-available-technicians-perf.test.ts
+new file mode 100644
+index 0000000..01107c9
+--- /dev/null
++++ b/test/unit/scheduling/use-cases/find-available-technicians-perf.test.ts
+@@ -0,0 +1,82 @@
++import { FindAvailableTechnicians } from '../../../../src/modules/scheduling/application/use-cases/find-available-technicians.js';
++import { Appointment } from '../../../../src/modules/scheduling/domain/appointment.js';
++import { WeeklyAvailability } from '../../../../src/modules/scheduling/domain/availability.js';
++import { Technician } from '../../../../src/modules/scheduling/domain/technician.js';
++import { DateRange } from '../../../../src/shared/kernel/date-range.js';
++import { InMemoryAppointmentRepository } from '../../../../src/modules/scheduling/infrastructure/persistence/in-memory-appointment.repository.js';
++import { InMemoryTechnicianRepository } from '../../../../src/modules/scheduling/infrastructure/persistence/in-memory-technician.repository.js';
++import { expectOk } from '../../../support/result.js';
++
++const NUM_TECHNICIANS = 300;
++const NUM_APPOINTMENTS = 3_000;
++// Monday 2026-12-07 as the start of the 4-week planning horizon
++const HORIZON_START = new Date('2026-12-07T00:00:00Z');
++const BOOKED_AT = new Date('2026-12-01T09:00:00Z');
++
++// Working-day offsets (Mon–Fri) for weeks 0–3
++const WORKING_DAY_OFFSETS = [0, 1, 2, 3, 4, 7, 8, 9, 10, 11, 14, 15, 16, 17, 18, 21, 22, 23, 24, 25];
++
++async function buildFixture() {
++  const techRepo = new InMemoryTechnicianRepository();
++  const apptRepo = new InMemoryAppointmentRepository();
++
++  // 300 technicians — all with 'electrical', available Mon–Fri 07:00–17:00 UTC
++  const availability = expectOk(
++    WeeklyAvailability.create([1, 2, 3, 4, 5].map((weekday) => ({ weekday, start: '07:00', end: '17:00' }))),
++  );
++  for (let i = 0; i < NUM_TECHNICIANS; i++) {
++    const tech = expectOk(Technician.register(`t-${i}`, { name: `Tech ${i}`, skills: ['electrical'] }));
++    await techRepo.save(tech.changeAvailability(availability));
++  }
++
++  // 3,000 booked appointments: each technician gets 10, placed at 07:00–08:00 so they
++  // never clash with our 10:00–12:00 query window
++  for (let i = 0; i < NUM_APPOINTMENTS; i++) {
++    const technicianId = `t-${i % NUM_TECHNICIANS}`;
++    const dayOffset = WORKING_DAY_OFFSETS[Math.floor(i / NUM_TECHNICIANS)];
++    const startMs = HORIZON_START.getTime() + dayOffset * 86_400_000 + 7 * 3_600_000;
++    const start = new Date(startMs);
++    const end = new Date(startMs + 3_600_000);
++    const period = expectOk(DateRange.create(start, end));
++    await apptRepo.save(
++      expectOk(Appointment.book(`a-${i}`, { technicianId, workOrderRef: `WO-${i}`, customerId: 'c-1', period }, BOOKED_AT)),
++    );
++  }
++
++  return new FindAvailableTechnicians(techRepo, apptRepo);
++}
++
++describe('FindAvailableTechnicians – performance', () => {
++  it('median response time is under 50 ms with 300 technicians and 3 000 appointments', async () => {
++    const useCase = await buildFixture();
++
++    // 25 different 2-hour slots within working hours (10:00–12:00 on successive working days)
++    const slots = Array.from({ length: 25 }, (_, i) => {
++      const dayOffset = WORKING_DAY_OFFSETS[i % WORKING_DAY_OFFSETS.length];
++      const startMs = HORIZON_START.getTime() + dayOffset * 86_400_000 + 10 * 3_600_000;
++      return {
++        skill: 'electrical' as const,
++        start: new Date(startMs).toISOString(),
++        end: new Date(startMs + 2 * 3_600_000).toISOString(),
++      };
++    });
++
++    // Warm-up: 5 requests
++    for (let i = 0; i < 5; i++) {
++      await useCase.execute(slots[i]);
++    }
++
++    // Measured: 20 requests
++    const times: number[] = [];
++    for (let i = 5; i < 25; i++) {
++      const t0 = performance.now();
++      await useCase.execute(slots[i]);
++      times.push(performance.now() - t0);
++    }
++
++    times.sort((a, b) => a - b);
++    const median = (times[9] + times[10]) / 2;
++
++    expect(median).toBeLessThan(50);
++  }, 30_000);
++});

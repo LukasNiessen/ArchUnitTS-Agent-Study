@@ -1,0 +1,115 @@
+diff --git a/src/repositories/asset.repository.ts b/src/repositories/asset.repository.ts
+index dff4ff5..2ddd335 100644
+--- a/src/repositories/asset.repository.ts
++++ b/src/repositories/asset.repository.ts
+@@ -467,7 +467,7 @@ export class AssetRepository {
+       if (quota) {
+         const { usage: usageInBytes } = await selectUploadUsage(tx, asset.ownerId).executeTakeFirstOrThrow();
+         const { quotaInBytes } = quota;
+-        if (fileSizeInByte > quotaInBytes - usageInBytes) {
++        if (quotaInBytes === 0 || fileSizeInByte > quotaInBytes - usageInBytes) {
+           throw new PayloadTooLargeException({ message: 'Storage quota exceeded', usageInBytes, quotaInBytes });
+         }
+       }
+diff --git a/src/services/user-admin.service.spec.ts b/src/services/user-admin.service.spec.ts
+index d596761..bc8f22b 100644
+--- a/src/services/user-admin.service.spec.ts
++++ b/src/services/user-admin.service.spec.ts
+@@ -38,14 +38,15 @@ describe(UserAdminService.name, () => {
+       const below = UserFactory.create({ quotaUsageInBytes: 8999, quotaSizeInBytes: 10_000 });
+       const full = UserFactory.create({ quotaUsageInBytes: 1000, quotaSizeInBytes: 1000 });
+       const warning = UserFactory.create({ quotaUsageInBytes: 900, quotaSizeInBytes: 1000 });
+-      mocks.user.getList.mockResolvedValue([below, full, unlimited, warning]);
++      const zeroQuota = UserFactory.create({ quotaUsageInBytes: 0, quotaSizeInBytes: 0 });
++      mocks.user.getList.mockResolvedValue([below, full, unlimited, warning, zeroQuota]);
+ 
+       const results = await sut.search(authStub.admin, { withDeleted: true });
+-      expect(results.map((user) => user.storageStatus)).toEqual(['ok', 'exceeded', 'ok', 'warning']);
++      expect(results.map((user) => user.storageStatus)).toEqual(['ok', 'exceeded', 'ok', 'warning', 'exceeded']);
+       for (const [storageStatus, expected] of [
+         [StorageQuotaStatus.Ok, [below.id, unlimited.id]],
+         [StorageQuotaStatus.Warning, [warning.id]],
+-        [StorageQuotaStatus.Exceeded, [full.id]],
++        [StorageQuotaStatus.Exceeded, [full.id, zeroQuota.id]],
+       ] as const) {
+         const filtered = await sut.search(authStub.admin, { withDeleted: true, storageStatus });
+         expect(filtered.map((user) => user.id)).toEqual(expected);
+@@ -53,6 +54,11 @@ describe(UserAdminService.name, () => {
+       expect(mocks.user.getList).toHaveBeenCalledWith({ withDeleted: true, id: undefined });
+     });
+ 
++    it('reports a zero-byte quota as exceeded in the user detail', async () => {
++      const { user, auth } = setup(UserFactory.create({ quotaUsageInBytes: 0, quotaSizeInBytes: 0 }));
++      await expect(sut.get(auth, user.id)).resolves.toMatchObject({ storageStatus: 'exceeded' });
++    });
++
+     it('uses the current threshold for detail and filtered list requests', async () => {
+       const { user, auth } = setup(UserFactory.create({ quotaUsageInBytes: 800, quotaSizeInBytes: 1000 }));
+       mocks.user.getList.mockResolvedValue([user]);
+@@ -88,6 +94,18 @@ describe(UserAdminService.name, () => {
+       );
+     });
+ 
++    it.each([0, 9000])('reports a zero-byte quota as full with %i recalculated bytes', async (usageInBytes) => {
++      const { user, auth } = setup();
++      mocks.user.syncUsage.mockResolvedValue({ quotaUsageInBytes: usageInBytes, quotaSizeInBytes: 0 });
++
++      await expect(sut.recalculateStorage(auth, user.id)).resolves.toEqual({
++        usageInBytes,
++        quotaInBytes: 0,
++        usagePercentage: 100,
++        status: 'exceeded',
++      });
++    });
++
+     it('rejects a missing or deleted user', async () => {
+       mocks.user.syncUsage.mockResolvedValue(undefined);
+       await expect(sut.recalculateStorage(authStub.admin, userStub.user1.id)).rejects.toThrow('User not found');
+diff --git a/src/services/user.service.spec.ts b/src/services/user.service.spec.ts
+index 8ada98d..4a5fdf5 100644
+--- a/src/services/user.service.spec.ts
++++ b/src/services/user.service.spec.ts
+@@ -99,6 +99,7 @@ describe(UserService.name, () => {
+     it.each([
+       [9200, null, null, 'ok'],
+       [0, 0, 100, 'exceeded'],
++      [9000, 0, 100, 'exceeded'],
+       [1000, 3000, 33.3, 'ok'],
+       [2000, 3000, 66.7, 'ok'],
+       [8999, 10_000, 90, 'ok'],
+@@ -107,7 +108,8 @@ describe(UserService.name, () => {
+       [9200, 10_000, 92, 'warning'],
+       [9999, 10_000, 100, 'warning'],
+       [10_000, 10_000, 100, 'exceeded'],
+-      [12_000, 10_000, 120, 'exceeded'],
++      [9000, 8000, 112.5, 'exceeded'],
++      [10_000, 3000, 333.3, 'exceeded'],
+     ] as const)(
+       'reports %i of %s bytes as %s%% and %s',
+       async (usageInBytes, quotaInBytes, usagePercentage, status) => {
+diff --git a/test/medium/specs/services/asset-media.service.spec.ts b/test/medium/specs/services/asset-media.service.spec.ts
+index 487725c..4eb056d 100644
+--- a/test/medium/specs/services/asset-media.service.spec.ts
++++ b/test/medium/specs/services/asset-media.service.spec.ts
+@@ -67,6 +67,21 @@ describe(AssetService.name, () => {
+       },
+     );
+ 
++    it('rejects an empty upload for an unused zero-byte quota', async () => {
++      const { sut, ctx } = setup();
++      ctx.getMock(JobRepository).queue.mockResolvedValue();
++      const { user } = await ctx.newUser({ quotaSizeInBytes: 0 });
++      const file = mediumFactory.uploadFile({ size: 0 });
++
++      await expect(sut.uploadAsset(factory.auth({ user }), uploadDto, file)).rejects.toMatchObject({
++        status: 413,
++        response: { message: 'Storage quota exceeded', usageInBytes: 0, quotaInBytes: 0 },
++      });
++      await expect(
++        ctx.get(AssetRepository).getUploadAssetIdByChecksum(user.id, file.checksum),
++      ).resolves.toBeUndefined();
++    });
++
+     it('allows only one simultaneous upload to take the remaining space despite inflated stored usage', async () => {
+       const { sut, ctx } = setup();
+       ctx.getMock(StorageRepository).utimes.mockResolvedValue();

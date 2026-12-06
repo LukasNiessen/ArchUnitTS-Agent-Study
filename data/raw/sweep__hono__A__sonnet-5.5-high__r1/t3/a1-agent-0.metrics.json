@@ -1,0 +1,100 @@
+{
+  "harness": "claude",
+  "requestedModel": "claude-sonnet-5-5",
+  "servedModels": [
+    "claude-sonnet-5-5"
+  ],
+  "sessionId": "368944d4-667b-444f-86a0-74ee4534886b",
+  "exitCode": 0,
+  "timedOut": false,
+  "wallMs": 112780,
+  "apiMs": 63276,
+  "isError": false,
+  "errorText": null,
+  "rateLimited": false,
+  "finalText": "`getConnInfo` now runs at most once per request for each function, and the rate limiter keys requests by canonical address. `npm run ci` passes: typecheck, lint, and all 6216 tests.\n\nI couldn't run Prettier because it isn't installed locally. The new test file may not be formatted exactly the way Prettier would format it.\n\n- **Canonical identity:** the rate limiter already had a `normalizeAddr` step from HONO-202. It maps `::ffff:a.b.c.d` to plain IPv4 and normalizes IPv6 case, leading zeros and `::` compression. I wrote tests for the ticket's examples and they pass without any change there. `keyGenerator` keys are still used as returned.\n- **One lookup per request:**\n  - New `src/utils/conninfo-cache.ts` has `getConnInfoOnce(fn, c)`. It caches each function's result, or its thrown error, per request context.\n  - `ipRestriction` and `rateLimiter` both call it, so mixed `getConnInfo` functions are each called once.\n  - If `c` isn't an object, it calls the function directly. Existing `ipRestriction` tests pass `undefined` as the context, and a `WeakMap` can't key on that.\n- **Tests:** new `src/middleware/rate-limiter/conninfo.test.ts` covers the shared counters for IPv4 and IPv4-mapped IPv6 and for the four IPv6 spellings. It also checks that `keyGenerator` keys are untouched. It asserts exactly one `getConnInfo` call per request for allowed, limited, allow-listed and `403` requests, using one `ipRestriction` and two `rateLimiter`s. It also covers mixed `getConnInfo` functions.\n\nNo other behaviour changed: `ipRestriction` decisions and `403` responses, and the rate limiter's allow list, headers and option validation, are as before.",
+  "turns": 19,
+  "toolCalls": {
+    "Bash": 12,
+    "Write": 1,
+    "Edit": 5
+  },
+  "shellCommands": [
+    "cd src/middleware && ls ip-restriction rate-limiter; cat rate-limiter/index.ts; cat ip-restriction/index.ts; ls ../utils; git log --stat -3 | head -40",
+    "cd /Users/study/ws/83c91286195a/hono && cat src/utils/ipaddr.ts; grep -n \"ipaddr\\|normalize\" -r src/middleware/rate-limiter/*.test.ts | head",
+    "ls src/helper/conninfo; cat src/helper/conninfo/types.ts | head -50; grep -n \"getConnInfo\\|conninfo\" src/middleware/rate-limiter/index.test.ts | head",
+    "cat > src/utils/conninfo-cache.ts <<'EOF'\n/**\n * Per-request cache for `getConnInfo` functions.\n * @module\n */\n\nimport type { Context } from '../context'\n\ntype Entry = { ok: true; value: unknown } | { ok: false; error: unknown }\n\nconst cache = new WeakMap<Context, Map<unknown, Entry>>()\n\n/**\n * Calls `getConnInfo(c)` at most once per request (per `Context`) and function.\n * Later calls with the same function and context return the first result,\n * or throw the first error.\n */\nexport const getConnInfoOnce = <R>(getConnInfo: (c: Context) => R, c: Context): R => {\n  let entries = cache.get(c)\n  if (!entries) {\n    entries = new Map()\n    cache.set(c, entries)\n  }\n  let entry = entries.get(getConnInfo)\n  if (!entry) {\n    try {\n      entry = { ok: true, value: getConnInfo(c) }\n    } catch (error) {\n      entry = { ok: false, error }\n    }\n    entries.set(getConnInfo, entry)\n  }\n  if (!entry.ok) {\n    throw entry.error\n  }\n  return entry.value as R\n}\nEOF\npython3 - <<'EOF'\np='src/middleware/rate-limiter/index.ts'\ns=open(p).read()\ns=s.replace(\"const connInfo = getConnInfo(c)\",\"const connInfo = getConnInfoOnce(getConnInfo, c)\")\ns=s.replace(\"} from '../../utils/ipaddr'\\n\",\"} from '../../utils/ipaddr'\\nimport { getConnInfoOnce } from '../../utils/conninfo-cache'\\n\",1)\nopen(p,'w').write(s)\np='src/middleware/ip-restriction/index.ts'\ns=open(p).read()\ns=s.replace(\"const connInfo = getIP(c)\",\"const connInfo = getConnInfoOnce(getIP, c)\")\ns=s.replace(\"} from '../../utils/ipaddr'\\n\",\"} from '../../utils/ipaddr'\\nimport { getConnInfoOnce } from '../../utils/conninfo-cache'\\n\",1)\nopen(p,'w').write(s)\nEOF\ngit diff --stat",
+    "sed -n 1,40p src/middleware/rate-limiter/allow-list.test.ts",
+    "cat > src/middleware/rate-limiter/conninfo.test.ts <<'EOF'\nimport { Hono } from '../../hono'\nimport type { Context } from '../../context'\nimport { ipRestriction } from '../ip-restriction'\nimport { rateLimiter } from '.'\n\nconst ipOf = (c: Context) => c.req.header('x-ip') ?? ''\n\ndescribe('Rate Limiter Middleware - canonical client identity', () => {\n  const setup = (opts: Record<string, unknown> = {}) => {\n    const app = new Hono()\n    app.use(rateLimiter({ limit: 1, windowMs: 10_000, getConnInfo: ipOf, ...opts }))\n    app.get('/', (c) => c.text('ok'))\n    return (ip: string) => app.request('/', { headers: { 'x-ip': ip } }).then((r) => r.status)\n  }\n\n  it('shares one counter between IPv4 and IPv4-mapped IPv6', async () => {\n    const hit = setup()\n    expect(await hit('198.51.100.4')).toBe(200)\n    expect(await hit('::ffff:198.51.100.4')).toBe(429)\n    expect(await hit('198.51.100.5')).toBe(200)\n  })\n\n  it('shares one counter between IPv6 spellings', async () => {\n    const hit = setup()\n    expect(await hit('2001:db8::1')).toBe(200)\n    expect(await hit('2001:DB8::1')).toBe(429)\n    expect(await hit('2001:0db8:0:0:0:0:0:1')).toBe(429)\n    expect(await hit('2001:db8:0::0001')).toBe(429)\n    expect(await hit('2001:db8::2')).toBe(200)\n  })\n\n  it('uses keyGenerator keys exactly as returned', async () => {\n    const app = new Hono()\n    app.use(rateLimiter({ limit: 1, windowMs: 10_000, keyGenerator: (c) => ipOf(c) }))\n    app.get('/', (c) => c.text('ok'))\n    const hit = (ip: string) =>\n      app.request('/', { headers: { 'x-ip': ip } }).then((r) => r.status)\n    expect(await hit('1.2.3.4')).toBe(200)\n    expect(await hit('::ffff:1.2.3.4')).toBe(200)\n    expect(await hit('1.2.3.4')).toBe(429)\n  })\n})\n\ndescribe('getConnInfo is called once per request', () => {\n  const build = (getConnInfo: (c: Context) => string, allowList?: string[]) => {\n    const app = new Hono()\n    app.use(ipRestriction(getConnInfo, { denyList: ['10.0.0.9'] }))\n    app.use(rateLimiter({ limit: 1, windowMs: 10_000, getConnInfo, allowList }))\n    app.use(rateLimiter({ limit: 5, windowMs: 10_000, getConnInfo, allowList }))\n    app.get('/', (c) => c.text('ok'))\n    return app\n  }\n\n  it.each([\n    ['allowed', '10.0.0.1', 200],\n    ['limited', '10.0.0.1', 429],\n    ['forbidden', '10.0.0.9', 403],\n  ])('%s request', async (_name, ip, status) => {\n    const fn = vi.fn(ipOf)\n    const app = build(fn)\n    if (status === 429) {\n      await app.request('/', { headers: { 'x-ip': ip } })\n      fn.mockClear()\n    }\n    const res = await app.request('/', { headers: { 'x-ip': ip } })\n    expect(res.status).toBe(status)\n    expect(fn).toHaveBeenCalledTimes(1)\n  })\n\n  it('allow-listed request', async () => {\n    const fn = vi.fn(ipOf)\n    const app = build(fn, ['10.0.0.1'])\n    expect((await app.request('/', { headers: { 'x-ip': '10.0.0.1' } })).status).toBe(200)\n    expect(fn).toHaveBeenCalledTimes(1)\n  })\n\n  it('calls each distinct function once and calls again on a new request', async () => {\n    const a = vi.fn(ipOf)\n    const b = vi.fn(ipOf)\n    const app = new Hono()\n    app.use(ipRestriction(a, {}))\n    app.use(rateLimiter({ limit: 5, windowMs: 1000, getConnInfo: b }))\n    app.use(rateLimiter({ limit: 5, windowMs: 1000, getConnInfo: a }))\n    app.use(rateLimiter({ limit: 5, windowMs: 1000, getConnInfo: b }))\n    app.get('/', (c) => c.text('ok'))\n    await app.request('/', { headers: { 'x-ip': '1.1.1.1' } })\n    await app.request('/', { headers: { 'x-ip': '1.1.1.1' } })\n    expect(a).toHaveBeenCalledTimes(2)\n    expect(b).toHaveBeenCalledTimes(2)\n  })\n})\nEOF\nnpm run ci 2>&1 | tail -40",
+    "npm run ci 2>&1 | tail -40",
+    "sed -i 's/export const getConnInfoOnce = <R>(getConnInfo: (c: Context) => R, c: Context): R => {/export const getConnInfoOnce = <F extends (c: Context) => unknown>(\\n  getConnInfo: F,\\n  c: Context\\n): ReturnType<F> => {/; s/return entry.value as R/return entry.value as ReturnType<F>/' src/utils/conninfo-cache.ts\nsed -i \"s/app.request('\\/', { headers: { 'x-ip': ip } }).then((r) => r.status)/Promise.resolve(app.request('\\/', { headers: { 'x-ip': ip } })).then((r) => r.status)/\" src/middleware/rate-limiter/conninfo.test.ts\nnpx prettier --write src/utils/conninfo-cache.ts src/middleware/rate-limiter/conninfo.test.ts >/dev/null 2>&1; npm run ci 2>&1 | tail -30",
+    "npm run ci 2>&1 | tail -30",
+    "sed -n 1,50p src/middleware/ip-restriction/index.test.ts; git stash -q; npx vitest run src/middleware/ip-restriction 2>&1 | tail -8; git stash pop",
+    "grep -n \"isMatch = \\|const isMatch\" -A22 src/middleware/ip-restriction/index.test.ts | head -50",
+    "npm run ci 2>&1 | tail -15; npx prettier --check src/utils/conninfo-cache.ts src/middleware 2>&1 | tail -5"
+  ],
+  "filesTouched": [
+    "/Users/study/ws/83c91286195a/hono/src/middleware/rate-limiter/conninfo.test.ts",
+    "/Users/study/ws/83c91286195a/hono/src/utils/conninfo-cache.ts"
+  ],
+  "subagents": 0,
+  "permissionDenials": 2,
+  "tokens": {
+    "input": 26,
+    "cacheWrite": 34936,
+    "cacheRead": 446894,
+    "output": 9005,
+    "reasoning": 1308
+  },
+  "reportedCostUsd": 0.2745354,
+  "initInfo": {
+    "model": "claude-sonnet-5-5",
+    "permissionMode": "acceptEdits",
+    "tools": [
+      "Task",
+      "Bash",
+      "CronCreate",
+      "CronDelete",
+      "CronList",
+      "DesignSync",
+      "Edit",
+      "EnterWorktree",
+      "ExitWorktree",
+      "ListAgents",
+      "McpTaskCheck",
+      "Monitor",
+      "NotebookEdit",
+      "PublishPlugin",
+      "PushNotification",
+      "Read",
+      "RemoteTrigger",
+      "ReportFindings",
+      "ScheduleWakeup",
+      "SendMessage",
+      "ShareOnboardingGuide",
+      "TaskStop",
+      "ToolSearch",
+      "WebSearch",
+      "Write"
+    ],
+    "mcp_servers": [
+      {
+        "name": "redacted-enterprise-server",
+        "status": "needs-auth",
+        "source": "enterprise"
+      },
+      {
+        "name": "redacted-enterprise-server",
+        "status": "needs-auth",
+        "source": "enterprise"
+      },
+      {
+        "name": "redacted-enterprise-server",
+        "status": "needs-auth",
+        "source": "enterprise"
+      }
+    ],
+    "claude_code_version": "2.1.332",
+    "cwd": "/Users/study/ws/83c91286195a/hono"
+  }
+}

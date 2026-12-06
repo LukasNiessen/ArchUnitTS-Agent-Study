@@ -1,0 +1,258 @@
+diff --git a/src/middleware/ip-restriction/index.ts b/src/middleware/ip-restriction/index.ts
+index 37a9115..5886242 100644
+--- a/src/middleware/ip-restriction/index.ts
++++ b/src/middleware/ip-restriction/index.ts
+@@ -6,6 +6,7 @@
+ import type { Context, MiddlewareHandler } from '../..'
+ import type { AddressType, GetConnInfo } from '../../helper/conninfo'
+ import { HTTPException } from '../../http-exception'
++import { getCachedConnInfo } from '../../utils/conn-info-cache'
+ import type { InvalidIPAddressError } from '../../utils/ipaddr'
+ import {
+   convertIPv4MappedIPv6ToIPv4,
+@@ -236,13 +237,21 @@ export const ipRestriction = (
+     })
+ 
+   return async function ipRestriction(c, next) {
+-    const connInfo = getIP(c)
+-    const addr = typeof connInfo === 'string' ? connInfo : connInfo.remote.address
++    const resolveConnInfo = () => {
++      const connInfo = getIP(c)
++      const resolved = typeof connInfo === 'string' ? connInfo : connInfo.remote.address
++      const resolvedAddr = resolved ?? ''
++      const resolvedType =
++        (typeof connInfo !== 'string' && connInfo.remote.addressType) ||
++        distinctRemoteAddr(resolvedAddr)
++      return { addr: resolvedAddr, type: resolvedType }
++    }
++    // c?.req?.raw is undefined in some test harnesses; skip caching when unavailable.
++    const raw = c?.req?.raw as Request | undefined
++    const { addr, type } = raw ? getCachedConnInfo(raw, getIP, resolveConnInfo) : resolveConnInfo()
+     if (!addr) {
+       throw blockError(c)
+     }
+-    const type =
+-      (typeof connInfo !== 'string' && connInfo.remote.addressType) || distinctRemoteAddr(addr)
+ 
+     const remoteData = { addr, type, isIPv4: type === 'IPv4' }
+ 
+diff --git a/src/middleware/rate-limiter/index.test.ts b/src/middleware/rate-limiter/index.test.ts
+index e85dbb4..be2986d 100644
+--- a/src/middleware/rate-limiter/index.test.ts
++++ b/src/middleware/rate-limiter/index.test.ts
+@@ -427,6 +427,117 @@ describe('rateLimiter - allowList', () => {
+   })
+ })
+ 
++describe('rateLimiter - canonical IP key (default key)', () => {
++  it('IPv4-mapped IPv6 and plain IPv4 share one counter', async () => {
++    let ip = '::ffff:198.51.100.4'
++    const app = new Hono()
++    app.use('*', rateLimiter({ limit: 2, windowMs: 60_000, getConnInfo: () => ip }))
++    app.get('/', (c) => c.text('ok'))
++
++    expect((await app.request('/')).status).toBe(200)
++    ip = '198.51.100.4'
++    expect((await app.request('/')).status).toBe(200)
++    // Both spellings consumed the shared quota of 2
++    ip = '::ffff:198.51.100.4'
++    expect((await app.request('/')).status).toBe(429)
++  })
++
++  it('IPv6 addresses that differ only in case/compression/leading zeros share one counter', async () => {
++    const spellings = ['2001:db8::1', '2001:DB8::1', '2001:0db8:0:0:0:0:0:1', '2001:db8:0::0001']
++    let currentIp = spellings[0]
++    const app = new Hono()
++    app.use('*', rateLimiter({ limit: 3, windowMs: 60_000, getConnInfo: () => currentIp }))
++    app.get('/', (c) => c.text('ok'))
++
++    for (const spelling of spellings.slice(0, 3)) {
++      currentIp = spelling
++      expect((await app.request('/')).status).toBe(200)
++    }
++    // Quota exhausted: any spelling should be blocked
++    currentIp = spellings[3]
++    expect((await app.request('/')).status).toBe(429)
++  })
++
++  it('different IPv4 addresses still have separate counters', async () => {
++    let ip = '10.0.0.1'
++    const app = new Hono()
++    app.use('*', rateLimiter({ limit: 1, windowMs: 60_000, getConnInfo: () => ip }))
++    app.get('/', (c) => c.text('ok'))
++
++    expect((await app.request('/')).status).toBe(200)
++    expect((await app.request('/')).status).toBe(429)
++    ip = '10.0.0.2'
++    expect((await app.request('/')).status).toBe(200)
++  })
++
++  it('keyGenerator keys are used exactly as returned (no normalization)', async () => {
++    const keys = ['1.2.3.4', '::ffff:1.2.3.4']
++    let idx = 0
++    const app = new Hono()
++    app.use(
++      '*',
++      rateLimiter({
++        limit: 1,
++        windowMs: 60_000,
++        getConnInfo: () => '1.2.3.4',
++        keyGenerator: () => keys[idx],
++      })
++    )
++    app.get('/', (c) => c.text('ok'))
++
++    // key '1.2.3.4' — allowed, then blocked
++    idx = 0
++    expect((await app.request('/')).status).toBe(200)
++    idx = 0
++    expect((await app.request('/')).status).toBe(429)
++
++    // key '::ffff:1.2.3.4' is a different string key — its own fresh quota
++    idx = 1
++    expect((await app.request('/')).status).toBe(200)
++  })
++})
++
++describe('rateLimiter - getConnInfo called at most once per request', () => {
++  it('shared getConnInfo is called once across ipRestriction + two rateLimiters', async () => {
++    let calls = 0
++    const getConnInfo = () => {
++      calls++
++      return '10.0.0.1'
++    }
++
++    const { ipRestriction } = await import('../ip-restriction/index')
++
++    const app = new Hono()
++    app.use('*', ipRestriction(getConnInfo, {}))
++    app.use('*', rateLimiter({ limit: 10, windowMs: 60_000, getConnInfo }))
++    app.use('*', rateLimiter({ limit: 5, windowMs: 60_000, getConnInfo }))
++    app.get('/', (c) => c.text('ok'))
++
++    calls = 0
++    await app.request('/')
++    expect(calls).toBe(1)
++  })
++
++  it('two different getConnInfo functions are each called once', async () => {
++    let calls1 = 0
++    let calls2 = 0
++    const getConnInfo1 = () => { calls1++; return '10.0.0.1' }
++    const getConnInfo2 = () => { calls2++; return '10.0.0.2' }
++
++    const app = new Hono()
++    app.use('*', rateLimiter({ limit: 10, windowMs: 60_000, getConnInfo: getConnInfo1 }))
++    app.use('*', rateLimiter({ limit: 10, windowMs: 60_000, getConnInfo: getConnInfo1 }))
++    app.use('*', rateLimiter({ limit: 10, windowMs: 60_000, getConnInfo: getConnInfo2 }))
++    app.get('/', (c) => c.text('ok'))
++
++    calls1 = 0
++    calls2 = 0
++    await app.request('/')
++    expect(calls1).toBe(1)
++    expect(calls2).toBe(1)
++  })
++})
++
+ describe('rateLimiter - option validation', () => {
+   it('throws when neither keyGenerator nor getConnInfo is given', () => {
+     expect(() => rateLimiter({ limit: 10, windowMs: 1000 })).toThrow(TypeError)
+diff --git a/src/middleware/rate-limiter/index.ts b/src/middleware/rate-limiter/index.ts
+index 1beb9d2..071cb9a 100644
+--- a/src/middleware/rate-limiter/index.ts
++++ b/src/middleware/rate-limiter/index.ts
+@@ -6,6 +6,14 @@
+ import type { Context } from '../../context'
+ import type { AddressType, GetConnInfo } from '../../helper/conninfo'
+ import type { MiddlewareHandler } from '../../types'
++import { getCachedConnInfo } from '../../utils/conn-info-cache'
++import {
++  convertIPv4BinaryToString,
++  convertIPv4MappedIPv6ToIPv4,
++  convertIPv6BinaryToString,
++  convertIPv6ToBinary,
++  isIPv4MappedIPv6,
++} from '../../utils/ipaddr'
+ 
+ declare module '../..' {
+   interface ContextVariableMap extends RateLimiterVariables {}
+@@ -261,6 +269,21 @@ function resolveClientInfo(
+   return { addr, type }
+ }
+ 
++function normalizeIPKey(addr: string, type: AddressType): string {
++  if (type !== 'IPv6') {
++    return addr
++  }
++  try {
++    const binary = convertIPv6ToBinary(addr)
++    if (isIPv4MappedIPv6(binary)) {
++      return convertIPv4BinaryToString(convertIPv4MappedIPv6ToIPv4(binary))
++    }
++    return convertIPv6BinaryToString(binary)
++  } catch {
++    return addr
++  }
++}
++
+ export const rateLimiter = (options: RateLimiterOptions): MiddlewareHandler => {
+   const { limit, windowMs, keyGenerator, getConnInfo, allowList, skip, onLimited } = options
+ 
+@@ -285,13 +308,17 @@ export const rateLimiter = (options: RateLimiterOptions): MiddlewareHandler => {
+       return next()
+     }
+ 
+-    const clientInfo = getConnInfo ? resolveClientInfo(getConnInfo, c) : undefined
++    const clientInfo = getConnInfo
++      ? getCachedConnInfo(c.req.raw, getConnInfo, () => resolveClientInfo(getConnInfo, c))
++      : undefined
+ 
+     if (clientInfo && matchers.length > 0 && matchers.some((m) => m(clientInfo))) {
+       return next()
+     }
+ 
+-    const key = keyGenerator ? await keyGenerator(c) : clientInfo!.addr
++    const key = keyGenerator
++      ? await keyGenerator(c)
++      : normalizeIPKey(clientInfo!.addr, clientInfo!.type)
+ 
+     const { count, resetAt } = await store.increment(key, windowMs)
+ 
+diff --git a/src/utils/conn-info-cache.ts b/src/utils/conn-info-cache.ts
+new file mode 100644
+index 0000000..897b043
+--- /dev/null
++++ b/src/utils/conn-info-cache.ts
+@@ -0,0 +1,31 @@
++/**
++ * Per-request cache for getConnInfo results.
++ * Keyed by (Request, fn) so the same function is called at most once per request,
++ * even when shared across ipRestriction and multiple rateLimiter instances.
++ * @module
++ */
++
++import type { AddressType } from '../helper/conninfo'
++
++export type ConnInfoResult = { addr: string; type: AddressType }
++
++const cache = new WeakMap<Request, WeakMap<object, ConnInfoResult>>()
++
++export const getCachedConnInfo = (
++  req: Request,
++  fn: object,
++  resolve: () => ConnInfoResult
++): ConnInfoResult => {
++  let reqCache = cache.get(req)
++  if (!reqCache) {
++    reqCache = new WeakMap()
++    cache.set(req, reqCache)
++  }
++  const hit = reqCache.get(fn)
++  if (hit) {
++    return hit
++  }
++  const result = resolve()
++  reqCache.set(fn, result)
++  return result
++}

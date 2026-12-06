@@ -1,0 +1,173 @@
+diff --git a/node_modules/.vite/vitest/da39a3ee5e6b4b0d3255bfef95601890afd80709/results.json b/node_modules/.vite/vitest/da39a3ee5e6b4b0d3255bfef95601890afd80709/results.json
+index 7438a13..d2025ad 100644
+--- a/node_modules/.vite/vitest/da39a3ee5e6b4b0d3255bfef95601890afd80709/results.json
++++ b/node_modules/.vite/vitest/da39a3ee5e6b4b0d3255bfef95601890afd80709/results.json
+@@ -1 +1 @@
+-{"version":"4.1.12","results":[[":test/order.test.ts",{"duration":2.137916000000004,"failed":false}]]}
+\ No newline at end of file
++{"version":"4.1.12","results":[[":test/order.test.ts",{"duration":2.860624999999999,"failed":false}]]}
+\ No newline at end of file
+diff --git a/src/app/order-service.ts b/src/app/order-service.ts
+index 8f5f909..b5ec297 100644
+--- a/src/app/order-service.ts
++++ b/src/app/order-service.ts
+@@ -11,10 +11,13 @@ export class OrderService {
+ 
+   placeOrder(items: readonly OrderItem[], discountCode?: string): Order {
+     const lines = items.map((item) => {
+-      const unitPriceCents = this.catalog.unitPriceCents(item.sku);
+-      if (unitPriceCents === undefined) {
++      const normalPriceCents = this.catalog.unitPriceCents(item.sku);
++      if (normalPriceCents === undefined) {
+         throw new Error(`UNKNOWN_SKU: ${item.sku}`);
+       }
++      // Bulk pricing applies to the whole line; discount codes are applied later, on the order.
++      const unitPriceCents =
++        this.catalog.bulkUnitPriceCents(item.sku, item.quantity) ?? normalPriceCents;
+       return { sku: item.sku, quantity: item.quantity, unitPriceCents };
+     });
+     let discountPercent = 0;
+diff --git a/src/app/ports.ts b/src/app/ports.ts
+index 9ac1837..9e3c5fd 100644
+--- a/src/app/ports.ts
++++ b/src/app/ports.ts
+@@ -1,4 +1,6 @@
+ export interface PriceCatalog {
+   unitPriceCents(sku: string): number | undefined;
++  /** Bulk unit price applicable to `quantity` of `sku`, or undefined if no bulk price applies. */
++  bulkUnitPriceCents(sku: string, quantity: number): number | undefined;
+   discountPercent(code: string): number | undefined;
+ }
+diff --git a/src/infra/in-memory-price-catalog.ts b/src/infra/in-memory-price-catalog.ts
+index 2e2bca5..dd249dc 100644
+--- a/src/infra/in-memory-price-catalog.ts
++++ b/src/infra/in-memory-price-catalog.ts
+@@ -2,12 +2,30 @@ import type { PriceCatalog } from '../app/ports.js';
+ 
+ export class InMemoryPriceCatalog implements PriceCatalog {
+   private readonly prices = new Map<string, number>();
++  /** Per SKU: bulk tiers keyed by minimum quantity. */
++  private readonly bulkPrices = new Map<string, Map<number, number>>();
+   private readonly discountCodes = new Map<string, number>();
+ 
+   setPrice(sku: string, unitPriceCents: number): void {
+     this.prices.set(sku, unitPriceCents);
+   }
+ 
++  /**
++   * Sets the bulk unit price for `sku` when a line's quantity is at least `minQuantity`.
++   * Setting the same `minQuantity` again replaces the previous bulk price.
++   */
++  setBulkPrice(sku: string, minQuantity: number, unitPriceCents: number): void {
++    if (!Number.isInteger(minQuantity) || minQuantity < 1) {
++      throw new Error(`INVALID_MIN_QUANTITY: ${minQuantity}`);
++    }
++    let tiers = this.bulkPrices.get(sku);
++    if (tiers === undefined) {
++      tiers = new Map<number, number>();
++      this.bulkPrices.set(sku, tiers);
++    }
++    tiers.set(minQuantity, unitPriceCents);
++  }
++
+   addDiscountCode(code: string, percent: number): void {
+     if (!Number.isInteger(percent) || percent < 1 || percent > 100) {
+       throw new Error(`INVALID_DISCOUNT_PERCENT: ${percent}`);
+@@ -19,6 +37,21 @@ export class InMemoryPriceCatalog implements PriceCatalog {
+     return this.prices.get(sku);
+   }
+ 
++  /** Uses the highest tier whose minimum quantity is reached (the best price for the buyer). */
++  bulkUnitPriceCents(sku: string, quantity: number): number | undefined {
++    const tiers = this.bulkPrices.get(sku);
++    if (tiers === undefined) return undefined;
++    let bestMin = 0;
++    let price: number | undefined;
++    for (const [minQuantity, unitPriceCents] of tiers) {
++      if (quantity >= minQuantity && minQuantity > bestMin) {
++        bestMin = minQuantity;
++        price = unitPriceCents;
++      }
++    }
++    return price;
++  }
++
+   discountPercent(code: string): number | undefined {
+     return this.discountCodes.get(code);
+   }
+diff --git a/test/order.test.ts b/test/order.test.ts
+index 120b9b9..dc992ed 100644
+--- a/test/order.test.ts
++++ b/test/order.test.ts
+@@ -16,6 +16,71 @@ describe('placing orders', () => {
+   });
+ });
+ 
++describe('bulk prices', () => {
++  it('uses the normal price below the bulk threshold', () => {
++    const { catalog, orders } = createShop();
++    catalog.setPrice('A', 1000);
++    catalog.setBulkPrice('A', 10, 800);
++    const order = orders.placeOrder([{ sku: 'A', quantity: 9 }]);
++    expect(order.lines[0].unitPriceCents).toBe(1000);
++    expect(order.totalCents).toBe(9000);
++  });
++
++  it('uses the bulk price for the whole line at the threshold', () => {
++    const { catalog, orders } = createShop();
++    catalog.setPrice('A', 1000);
++    catalog.setBulkPrice('A', 10, 800);
++    const order = orders.placeOrder([{ sku: 'A', quantity: 10 }]);
++    expect(order.lines[0].unitPriceCents).toBe(800);
++    expect(order.subtotalCents).toBe(8000);
++    expect(order.totalCents).toBe(8000);
++  });
++
++  it('applies bulk pricing per line', () => {
++    const { catalog, orders } = createShop();
++    catalog.setPrice('A', 1000);
++    catalog.setPrice('B', 300);
++    catalog.setBulkPrice('A', 5, 900);
++    const order = orders.placeOrder([{ sku: 'A', quantity: 5 }, { sku: 'B', quantity: 5 }]);
++    expect(order.lines.map((l) => l.unitPriceCents)).toEqual([900, 300]);
++    expect(order.subtotalCents).toBe(4500 + 1500);
++  });
++
++  it('uses the highest applicable tier', () => {
++    const { catalog, orders } = createShop();
++    catalog.setPrice('A', 1000);
++    catalog.setBulkPrice('A', 10, 800);
++    catalog.setBulkPrice('A', 50, 700);
++    expect(orders.placeOrder([{ sku: 'A', quantity: 49 }]).lines[0].unitPriceCents).toBe(800);
++    expect(orders.placeOrder([{ sku: 'A', quantity: 50 }]).lines[0].unitPriceCents).toBe(700);
++  });
++
++  it('replaces the bulk price for the same threshold', () => {
++    const { catalog, orders } = createShop();
++    catalog.setPrice('A', 1000);
++    catalog.setBulkPrice('A', 10, 800);
++    catalog.setBulkPrice('A', 10, 750);
++    expect(orders.placeOrder([{ sku: 'A', quantity: 10 }]).lines[0].unitPriceCents).toBe(750);
++  });
++
++  it('applies discount codes after bulk pricing', () => {
++    const { catalog, orders } = createShop();
++    catalog.setPrice('A', 1000);
++    catalog.setBulkPrice('A', 10, 800);
++    catalog.addDiscountCode('TEN', 10);
++    const order = orders.placeOrder([{ sku: 'A', quantity: 10 }], 'TEN');
++    expect(order.subtotalCents).toBe(8000);
++    expect(order.discountCents).toBe(800);
++    expect(order.totalCents).toBe(7200);
++  });
++
++  it.each([0, 1.5, -2])('rejects invalid minimum quantity %s', (minQuantity) => {
++    const { catalog } = createShop();
++    catalog.setPrice('A', 1000);
++    expect(() => catalog.setBulkPrice('A', minQuantity, 800)).toThrow('INVALID_MIN_QUANTITY');
++  });
++});
++
+ describe('discount codes', () => {
+   it('has no discount without a code', () => {
+     const { catalog, orders } = createShop();

@@ -1,0 +1,256 @@
+diff --git a/src/repositories/asset.repository.ts b/src/repositories/asset.repository.ts
+index 1707ed2..c4ce6d3 100644
+--- a/src/repositories/asset.repository.ts
++++ b/src/repositories/asset.repository.ts
+@@ -703,6 +703,19 @@ export class AssetRepository {
+     return asset?.id;
+   }
+ 
++  @GenerateSql({ params: [DummyValue.UUID] })
++  async getUserActualStorageUsage(ownerId: string): Promise<number> {
++    const result = await this.db
++      .selectFrom('asset')
++      .leftJoin('asset_exif', 'asset_exif.assetId', 'asset.id')
++      .select((eb) => eb.fn.coalesce(eb.fn.sum<number>('asset_exif.fileSizeInByte'), eb.lit(0)).as('usage'))
++      .where('asset.libraryId', 'is', null)
++      .where('asset.ownerId', '=', asUuid(ownerId))
++      .executeTakeFirst();
++
++    return result?.usage ?? 0;
++  }
++
+   findLivePhotoMatch(options: LivePhotoSearchOptions) {
+     const { ownerId, libraryId, otherAssetId, livePhotoCID, type } = options;
+     return this.db
+diff --git a/src/services/asset-media.service.spec.ts b/src/services/asset-media.service.spec.ts
+index a9ff26f..a6e49f4 100644
+--- a/src/services/asset-media.service.spec.ts
++++ b/src/services/asset-media.service.spec.ts
+@@ -1,6 +1,7 @@
+ import {
+   BadRequestException,
+-  InternalServerErrorException,
++  HttpException,
++  HttpStatus,
+   NotFoundException,
+   UnauthorizedException,
+ } from '@nestjs/common';
+@@ -13,7 +14,6 @@ import { AssetFileType, AssetType, AssetVisibility, CacheControl, JobName } from
+ import { AuthRequest } from 'src/middleware/auth.guard.js';
+ import { AssetMediaService } from 'src/services/asset-media.service.js';
+ import type { UploadBody } from 'src/types.js';
+-import { ASSET_CHECKSUM_CONSTRAINT } from 'src/utils/database.js';
+ import { ImmichFileResponse } from 'src/utils/file.js';
+ import { AssetFileFactory } from 'test/factories/asset-file.factory.js';
+ import { AssetFactory } from 'test/factories/asset.factory.js';
+@@ -315,15 +315,28 @@ describe(AssetMediaService.name, () => {
+         size: 42,
+       };
+ 
+-      mocks.asset.create.mockResolvedValue(assetEntity);
+-
+-      await expect(
+-        sut.uploadAsset(
+-          { ...authStub.admin, user: { ...authStub.admin.user, quotaSizeInBytes: 42, quotaUsageInBytes: 1 } },
+-          createDto,
+-          file,
+-        ),
+-      ).rejects.toBeInstanceOf(BadRequestException);
++      mocks.asset.getUploadAssetIdByChecksum.mockResolvedValue(undefined);
++      mocks.asset.getUserActualStorageUsage.mockResolvedValue(100);
++
++      const auth = { ...authStub.admin, user: { ...authStub.admin.user, quotaSizeInBytes: 120 } };
++
++      let caughtError: unknown;
++      try {
++        await sut.uploadAsset(auth, createDto, file);
++      } catch (error) {
++        caughtError = error;
++      }
++
++      expect(caughtError).toBeInstanceOf(HttpException);
++      if (caughtError instanceof HttpException) {
++        expect(caughtError.getStatus()).toBe(HttpStatus.PAYLOAD_TOO_LARGE);
++        const response = caughtError.getResponse();
++        expect(response).toEqual({
++          message: 'Storage quota exceeded',
++          usageInBytes: 100,
++          quotaInBytes: 120,
++        });
++      }
+ 
+       expect(mocks.asset.create).not.toHaveBeenCalled();
+       expect(mocks.asset.remove).not.toHaveBeenCalled();
+@@ -332,7 +345,6 @@ describe(AssetMediaService.name, () => {
+         data: { files: [file.originalPath, undefined] },
+       });
+       expect(mocks.event.emit).not.toHaveBeenCalled();
+-      expect(mocks.user.updateUsage).not.toHaveBeenCalledWith(authStub.user1.user.id, file.size);
+       expect(mocks.storage.utimes).not.toHaveBeenCalledWith(
+         file.originalPath,
+         expect.any(Date),
+@@ -374,10 +386,7 @@ describe(AssetMediaService.name, () => {
+         originalName: 'asset_1.jpeg',
+         size: 0,
+       };
+-      const error = new Error('unique key violation');
+-      (error as any).constraint_name = ASSET_CHECKSUM_CONSTRAINT;
+ 
+-      mocks.asset.create.mockRejectedValue(error);
+       mocks.asset.getUploadAssetIdByChecksum.mockResolvedValue(assetEntity.id);
+ 
+       await expect(sut.uploadAsset(authStub.user1, createDto, file)).resolves.toEqual({
+@@ -385,37 +394,14 @@ describe(AssetMediaService.name, () => {
+         status: AssetMediaStatus.DUPLICATE,
+       });
+ 
++      expect(mocks.asset.create).not.toHaveBeenCalled();
+       expect(mocks.job.queue).toHaveBeenCalledWith({
+         name: JobName.FileDelete,
+         data: { files: ['fake_path/asset_1.jpeg', undefined] },
+       });
+-      expect(mocks.user.updateUsage).not.toHaveBeenCalled();
++      expect(mocks.event.emit).not.toHaveBeenCalled();
+     });
+ 
+-    it('should throw an error if the duplicate could not be found by checksum', async () => {
+-      const file = {
+-        uuid: 'random-uuid',
+-        originalPath: 'fake_path/asset_1.jpeg',
+-        mimeType: 'image/jpeg',
+-        checksum: Buffer.from('file hash', 'utf8'),
+-        originalName: 'asset_1.jpeg',
+-        size: 0,
+-      };
+-      const error = new Error('unique key violation');
+-      (error as any).constraint_name = ASSET_CHECKSUM_CONSTRAINT;
+-
+-      mocks.asset.create.mockRejectedValue(error);
+-
+-      await expect(sut.uploadAsset(authStub.user1, createDto, file)).rejects.toBeInstanceOf(
+-        InternalServerErrorException,
+-      );
+-
+-      expect(mocks.job.queue).toHaveBeenCalledWith({
+-        name: JobName.FileDelete,
+-        data: { files: ['fake_path/asset_1.jpeg', undefined] },
+-      });
+-      expect(mocks.user.updateUsage).not.toHaveBeenCalled();
+-    });
+ 
+     it('should handle a live photo', async () => {
+       const motionAsset = AssetFactory.from({ type: AssetType.Video, visibility: AssetVisibility.Hidden })
+diff --git a/src/services/asset-media.service.ts b/src/services/asset-media.service.ts
+index 4e039f9..7179571 100644
+--- a/src/services/asset-media.service.ts
++++ b/src/services/asset-media.service.ts
+@@ -1,4 +1,10 @@
+-import { BadRequestException, Injectable, InternalServerErrorException, NotFoundException } from '@nestjs/common';
++import {
++  BadRequestException,
++  HttpException,
++  HttpStatus,
++  Injectable,
++  NotFoundException,
++} from '@nestjs/common';
+ import sanitize from 'sanitize-filename';
+ import { StorageCore } from 'src/cores/storage.core.js';
+ import { Asset, AuthSharedLink } from 'src/database.js';
+@@ -32,7 +38,6 @@ import { BaseService } from 'src/services/base.service.js';
+ import type { UploadFile, UploadRequest } from 'src/types.js';
+ import { requireUploadAccess } from 'src/utils/access.js';
+ import { asUploadRequest, onBeforeLink } from 'src/utils/asset.util.js';
+-import { isAssetChecksumConstraint } from 'src/utils/database.js';
+ import {
+   ImmichFileResponse,
+   getDownloadFile,
+@@ -144,7 +149,24 @@ export class AssetMediaService extends BaseService {
+         ids: [auth.user.id],
+       });
+ 
+-      this.requireQuota(auth, file.size);
++      // Check for duplicate first (before quota check)
++      const existingDuplicateId = await this.assetRepository.getUploadAssetIdByChecksum(auth.user.id, file.checksum);
++      if (existingDuplicateId) {
++        // Clean up the uploaded file since we're not creating a new asset
++        await this.jobRepository.queue({
++          name: JobName.FileDelete,
++          data: { files: [file.originalPath, sidecarFile?.originalPath] },
++        });
++
++        if (auth.sharedLink) {
++          await this.addToSharedLink(auth.sharedLink, existingDuplicateId);
++        }
++        this.logger.debug(`Duplicate asset upload detected: existing asset ${existingDuplicateId}`);
++        return { status: AssetMediaStatus.DUPLICATE, id: existingDuplicateId };
++      }
++
++      // Check quota using actual storage usage
++      await this.checkStorageQuota(auth, file.size);
+ 
+       if (dto.livePhotoVideoId) {
+         if (auth.sharedLink) {
+@@ -220,22 +242,6 @@ export class AssetMediaService extends BaseService {
+         data: { files: [file.originalPath, sidecarFile?.originalPath] },
+       });
+ 
+-      // handle duplicates with a success response
+-      if (isAssetChecksumConstraint(error)) {
+-        const duplicateId = await this.assetRepository.getUploadAssetIdByChecksum(auth.user.id, file.checksum);
+-        if (!duplicateId) {
+-          this.logger.error(`Error locating duplicate for checksum constraint`);
+-          throw new InternalServerErrorException();
+-        }
+-
+-        if (auth.sharedLink) {
+-          await this.addToSharedLink(auth.sharedLink, duplicateId);
+-        }
+-
+-        this.logger.debug(`Duplicate asset upload rejected: existing asset ${duplicateId}`);
+-        return { status: AssetMediaStatus.DUPLICATE, id: duplicateId };
+-      }
+-
+       // clean up the asset row if one was created
+       if (asset) {
+         await this.assetRepository.remove({ id: asset.id });
+@@ -367,9 +373,25 @@ export class AssetMediaService extends BaseService {
+     });
+   }
+ 
+-  private requireQuota(auth: AuthDto, size: number) {
+-    if (auth.user.quotaSizeInBytes !== null && auth.user.quotaSizeInBytes < auth.user.quotaUsageInBytes + size) {
+-      throw new BadRequestException('Quota has been exceeded!');
++  private async checkStorageQuota(auth: AuthDto, uploadFileSizeInBytes: number): Promise<void> {
++    // Users without a quota are not limited
++    if (auth.user.quotaSizeInBytes === null) {
++      return;
++    }
++
++    // Get the actual storage usage (sum of all original file sizes)
++    const actualUsageInBytes = await this.assetRepository.getUserActualStorageUsage(auth.user.id);
++
++    // Check if the upload would exceed the quota
++    if (actualUsageInBytes + uploadFileSizeInBytes > auth.user.quotaSizeInBytes) {
++      throw new HttpException(
++        {
++          message: 'Storage quota exceeded',
++          usageInBytes: actualUsageInBytes,
++          quotaInBytes: auth.user.quotaSizeInBytes,
++        },
++        HttpStatus.PAYLOAD_TOO_LARGE,
++      );
+     }
+   }
+ }
+diff --git a/test/repositories/asset.repository.mock.ts b/test/repositories/asset.repository.mock.ts
+index 58d75fe..4df8d6a 100644
+--- a/test/repositories/asset.repository.mock.ts
++++ b/test/repositories/asset.repository.mock.ts
+@@ -19,6 +19,7 @@ export const newAssetRepositoryMock = (): Mocked<RepositoryInterface<AssetReposi
+     getByChecksum: vitest.fn(),
+     getByChecksums: vitest.fn(),
+     getUploadAssetIdByChecksum: vitest.fn(),
++    getUserActualStorageUsage: vitest.fn(),
+     getLivePhotoCount: vitest.fn(),
+     updateAll: vitest.fn(),
+     getByLibraryIdAndOriginalPath: vitest.fn(),

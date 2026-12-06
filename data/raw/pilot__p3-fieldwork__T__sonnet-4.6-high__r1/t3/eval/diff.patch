@@ -1,0 +1,199 @@
+diff --git a/src/modules/scheduling/application/use-cases/find-available-technicians.ts b/src/modules/scheduling/application/use-cases/find-available-technicians.ts
+index d10ec87..2ad541d 100644
+--- a/src/modules/scheduling/application/use-cases/find-available-technicians.ts
++++ b/src/modules/scheduling/application/use-cases/find-available-technicians.ts
+@@ -1,7 +1,6 @@
+-import type { DateRange } from '../../../../shared/kernel/date-range.js';
+ import type { EntityId } from '../../../../shared/kernel/ids.js';
+ import { ok, type Result } from '../../../../shared/kernel/result.js';
+-import { findClash } from '../../domain/appointment.js';
++import type { Appointment } from '../../domain/appointment.js';
+ import { parsePeriod } from '../../domain/period.js';
+ import type { Skill } from '../../domain/skill.js';
+ import type { Technician } from '../../domain/technician.js';
+@@ -38,17 +37,30 @@ export class FindAvailableTechnicians {
+     const technicians = await this.technicians.findAll({ skill: input.skill, active: true });
+     const candidates = technicians.filter((technician) => technician.checkCanTake(input.skill, period.value).ok);
+ 
++    const bookedByTechnician = await this.indexBookedAppointments();
++
+     const available: Technician[] = [];
+     for (const technician of candidates) {
+-      if (!(await this.hasClash(technician.id, period.value))) {
++      const techAppointments = bookedByTechnician.get(technician.id);
++      if (!techAppointments?.some((a) => a.clashesWith(period.value))) {
+         available.push(technician);
+       }
+     }
+     return ok(available.map(toTechnicianDto));
+   }
+ 
+-  private async hasClash(technicianId: EntityId, period: DateRange): Promise<boolean> {
+-    const appointments = await this.appointments.findAll();
+-    return findClash(appointments, technicianId, period) !== undefined;
++  private async indexBookedAppointments(): Promise<Map<EntityId, Appointment[]>> {
++    const all = await this.appointments.findAll();
++    const index = new Map<EntityId, Appointment[]>();
++    for (const appointment of all) {
++      if (!appointment.isBooked) continue;
++      const list = index.get(appointment.technicianId);
++      if (list) {
++        list.push(appointment);
++      } else {
++        index.set(appointment.technicianId, [appointment]);
++      }
++    }
++    return index;
+   }
+ }
+diff --git a/test/unit/scheduling/use-cases/find-available-technicians.perf.test.ts b/test/unit/scheduling/use-cases/find-available-technicians.perf.test.ts
+new file mode 100644
+index 0000000..e45da52
+--- /dev/null
++++ b/test/unit/scheduling/use-cases/find-available-technicians.perf.test.ts
+@@ -0,0 +1,145 @@
++import type { FastifyInstance } from 'fastify';
++
++import { buildApp } from '../../../../src/app.js';
++import { FixedClock } from '../../../../src/shared/infrastructure/fixed-clock.js';
++import { UuidIdGenerator } from '../../../../src/shared/infrastructure/uuid-id-generator.js';
++
++/**
++ * Performance test for FW-103: dispatch board median response time must be below 50 ms
++ * with 300 technicians and 3,000 booked appointments over a four-week horizon.
++ */
++describe('FindAvailableTechnicians performance', () => {
++  let app: FastifyInstance;
++
++  const NOW = '2026-12-06T00:00:00Z';
++
++  beforeAll(async () => {
++    app = buildApp({ clock: new FixedClock(NOW), idGenerator: new UuidIdGenerator() });
++
++    // Create 300 technicians with skill 'electrical', available Mon–Fri 07:00–17:00 UTC
++    const technicianIds: string[] = [];
++    for (let i = 0; i < 300; i++) {
++      const reg = await app.inject({
++        method: 'POST',
++        url: '/technicians',
++        payload: { name: `Technician ${i}`, skills: ['electrical'] },
++      });
++      expect(reg.statusCode).toBe(201);
++      const { id } = reg.json<{ id: string }>();
++      technicianIds.push(id);
++
++      const avail = await app.inject({
++        method: 'PUT',
++        url: `/technicians/${id}/availability`,
++        payload: {
++          shifts: [1, 2, 3, 4, 5].map((weekday) => ({ weekday, start: '07:00', end: '17:00' })),
++        },
++      });
++      expect(avail.statusCode).toBe(200);
++    }
++
++    // Create a customer for appointment booking
++    const custResp = await app.inject({
++      method: 'POST',
++      url: '/customers',
++      payload: { name: 'Perf Customer', email: 'perf@example.com', tier: 'standard' },
++    });
++    expect(custResp.statusCode).toBe(201);
++    const { id: customerId } = custResp.json<{ id: string }>();
++
++    // Book 3,000 appointments spread over the four-week horizon.
++    // We rotate through technicians and use non-overlapping 2-hour slots within Mon-Fri 07:00-17:00 UTC.
++    // Week starts: 2026-12-07 (Mon), 2026-12-14, 2026-12-21, 2026-12-28
++    const weekStarts = [
++      new Date('2026-12-07T00:00:00Z'),
++      new Date('2026-12-14T00:00:00Z'),
++      new Date('2026-12-21T00:00:00Z'),
++      new Date('2026-12-28T00:00:00Z'),
++    ];
++    // 5 days × 5 slots per day (07:00-09:00, 09:00-11:00, 11:00-13:00, 13:00-15:00, 15:00-17:00) = 25 slots/week × 4 weeks = 100 unique slots
++    // Rotate across slots for 3,000 appointments.
++    const slots: Array<{ start: string; end: string }> = [];
++    for (const weekStart of weekStarts) {
++      for (let dayOffset = 0; dayOffset < 5; dayOffset++) {
++        const dayMs = weekStart.getTime() + dayOffset * 24 * 60 * 60 * 1000;
++        for (let slotIndex = 0; slotIndex < 5; slotIndex++) {
++          const slotStartMs = dayMs + (7 + slotIndex * 2) * 60 * 60 * 1000;
++          const slotEndMs = slotStartMs + 2 * 60 * 60 * 1000;
++          slots.push({
++            start: new Date(slotStartMs).toISOString(),
++            end: new Date(slotEndMs).toISOString(),
++          });
++        }
++      }
++    }
++
++    // Distribute 3,000 appointments: each of the 100 slots gets 30 appointments (one per technician group)
++    let appointmentCount = 0;
++    for (let slotIdx = 0; slotIdx < slots.length && appointmentCount < 3000; slotIdx++) {
++      const slot = slots[slotIdx];
++      // 30 appointments per slot across different technicians
++      for (let j = 0; j < 30 && appointmentCount < 3000; j++) {
++        const technicianId = technicianIds[(slotIdx * 30 + j) % technicianIds.length];
++        const woRef = `WO-PERF-${String(appointmentCount).padStart(6, '0')}`;
++        const bookResp = await app.inject({
++          method: 'POST',
++          url: '/appointments',
++          payload: {
++            technicianId,
++            workOrderRef: woRef,
++            customerId,
++            start: slot.start,
++            end: slot.end,
++            requiredSkill: 'electrical',
++          },
++        });
++        // Some slots may conflict for a technician; skip failures
++        if (bookResp.statusCode === 201) {
++          appointmentCount++;
++        }
++      }
++    }
++  }, 120_000);
++
++  afterAll(async () => {
++    await app.close();
++  });
++
++  it('answers GET /technicians/available in under 50 ms median over 20 requests (after 5 warm-up)', async () => {
++    // 25 unique two-hour query slots within working hours over the four-week horizon
++    const querySlotsMs: Array<{ start: Date; end: Date }> = [];
++    const weekStarts = [
++      new Date('2026-12-07T00:00:00Z'),
++      new Date('2026-12-14T00:00:00Z'),
++      new Date('2026-12-21T00:00:00Z'),
++      new Date('2026-12-28T00:00:00Z'),
++    ];
++    for (const weekStart of weekStarts) {
++      for (let dayOffset = 0; dayOffset < 5 && querySlotsMs.length < 25; dayOffset++) {
++        const dayMs = weekStart.getTime() + dayOffset * 24 * 60 * 60 * 1000;
++        const slotStartMs = dayMs + 8 * 60 * 60 * 1000; // 08:00 UTC (within 07:00-17:00)
++        querySlotsMs.push({ start: new Date(slotStartMs), end: new Date(slotStartMs + 2 * 60 * 60 * 1000) });
++      }
++    }
++
++    const times: number[] = [];
++    for (let i = 0; i < 25; i++) {
++      const slot = querySlotsMs[i % querySlotsMs.length];
++      const url = `/technicians/available?skill=electrical&start=${slot.start.toISOString()}&end=${slot.end.toISOString()}`;
++
++      const t0 = performance.now();
++      const response = await app.inject({ method: 'GET', url });
++      const elapsed = performance.now() - t0;
++
++      expect(response.statusCode).toBe(200);
++
++      if (i >= 5) {
++        times.push(elapsed);
++      }
++    }
++
++    times.sort((a, b) => a - b);
++    const median = times[Math.floor(times.length / 2)];
++    expect(median).toBeLessThan(50);
++  }, 30_000);
++});

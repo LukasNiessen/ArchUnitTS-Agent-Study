@@ -1,0 +1,522 @@
+diff --git a/src/helper/conninfo/ip-matcher.ts b/src/helper/conninfo/ip-matcher.ts
+new file mode 100644
+index 0000000..21b3458
+--- /dev/null
++++ b/src/helper/conninfo/ip-matcher.ts
+@@ -0,0 +1,101 @@
++import {
++  convertIPv4MappedIPv6ToIPv4,
++  convertIPv4ToBinary,
++  convertIPv6BinaryToString,
++  convertIPv6ToBinary,
++  distinctRemoteAddr,
++  isIPv4MappedIPv6,
++} from '../../utils/ipaddr'
++import type { AddressType } from './types'
++
++interface RemoteAddress {
++  addr: string
++  isIPv4: boolean
++  binaryAddr?: bigint
++}
++
++export type IPRuleFunction = (remote: { addr: string; type: AddressType }) => boolean
++
++export type IPRule = string | IPRuleFunction
++
++export const createAddressMatcher = () => {
++  const staticRules: Set<string> = new Set()
++  const staticIPv4Rules: Set<bigint> = new Set()
++  const staticIPv6Rules: Set<bigint> = new Set()
++  const cidrRules: [boolean, bigint, bigint][] = []
++  const add = (rule: string, address: string, prefixText?: string): void => {
++    const type = distinctRemoteAddr(address)
++    if (type === undefined) {
++      throw new TypeError(`Invalid rule: ${rule}`)
++    }
++    let isIPv4 = type === 'IPv4'
++    const bits = isIPv4 ? 32 : 128
++    const prefix = prefixText === undefined ? bits : Number(prefixText)
++    if (prefixText !== undefined && (!/^[0-9]+$/.test(prefixText) || prefix > bits)) {
++      throw new TypeError(`Invalid rule: ${rule}`)
++    }
++    let binary = (isIPv4 ? convertIPv4ToBinary : convertIPv6ToBinary)(address)
++    if (prefix === bits) {
++      if (isIPv4) {
++        staticRules.add(address)
++        staticRules.add(`::ffff:${address}`)
++        staticIPv4Rules.add(binary)
++        staticIPv6Rules.add((0xffffn << 32n) | binary)
++      } else {
++        const normalized = convertIPv6BinaryToString(binary)
++        staticRules.add(normalized)
++        staticIPv6Rules.add(binary)
++        if (isIPv4MappedIPv6(binary)) {
++          staticRules.add(normalized.substring(7)) // remove ::ffff: prefix
++          staticIPv4Rules.add(convertIPv4MappedIPv6ToIPv4(binary))
++        }
++      }
++      return
++    }
++
++    const hostBits = BigInt(bits - prefix)
++    if (!isIPv4 && isIPv4MappedIPv6(binary) && prefix >= 96) {
++      isIPv4 = true
++      binary = convertIPv4MappedIPv6ToIPv4(binary)
++    }
++    const mask = -1n << hostBits
++    cidrRules.push([isIPv4, binary & mask, mask])
++  }
++
++  const matches = (remote: RemoteAddress): boolean => {
++    if (staticRules.has(remote.addr)) {
++      return true
++    }
++    const remoteAddr = (remote.binaryAddr ??= (
++      remote.isIPv4 ? convertIPv4ToBinary : convertIPv6ToBinary
++    )(remote.addr))
++    const remoteIPv4Addr =
++      remote.isIPv4 || isIPv4MappedIPv6(remoteAddr)
++        ? remote.isIPv4
++          ? remoteAddr
++          : convertIPv4MappedIPv6ToIPv4(remoteAddr)
++        : undefined
++    if ((remote.isIPv4 ? staticIPv4Rules : staticIPv6Rules).has(remoteAddr)) {
++      return true
++    }
++    for (const [isIPv4, addr, mask] of cidrRules) {
++      if (isIPv4) {
++        if (remoteIPv4Addr === undefined) {
++          continue
++        }
++        if ((remoteIPv4Addr & mask) === addr) {
++          return true
++        }
++        continue
++      }
++      if (remote.isIPv4) {
++        continue
++      }
++      if ((remoteAddr & mask) === addr) {
++        return true
++      }
++    }
++    return false
++  }
++  return { add, matches }
++}
+diff --git a/src/middleware/ip-restriction/index.ts b/src/middleware/ip-restriction/index.ts
+index 37a9115..9cb51db 100644
+--- a/src/middleware/ip-restriction/index.ts
++++ b/src/middleware/ip-restriction/index.ts
+@@ -5,17 +5,11 @@
+ 
+ import type { Context, MiddlewareHandler } from '../..'
+ import type { AddressType, GetConnInfo } from '../../helper/conninfo'
++import type { IPRule, IPRuleFunction } from '../../helper/conninfo/ip-matcher'
++import { createAddressMatcher } from '../../helper/conninfo/ip-matcher'
+ import { HTTPException } from '../../http-exception'
+ import type { InvalidIPAddressError } from '../../utils/ipaddr'
+-import {
+-  convertIPv4MappedIPv6ToIPv4,
+-  convertIPv4ToBinary,
+-  convertIPv6BinaryToString,
+-  convertIPv6ToBinary,
+-  distinctRemoteAddr,
+-  isIPv4MappedIPv6,
+-  INVALID_IP_ADDRESS_ERROR_CODE,
+-} from '../../utils/ipaddr'
++import { distinctRemoteAddr, INVALID_IP_ADDRESS_ERROR_CODE } from '../../utils/ipaddr'
+ 
+ /**
+  * Function to get IP Address
+@@ -34,136 +28,29 @@ type GetIPAddr = GetConnInfo | ((c: Context) => string)
+  * - `::1` static
+  * - `::1/10` CIDR Notation
+  */
+-type IPRestrictionRuleFunction = (addr: { addr: string; type: AddressType }) => boolean
+-export type IPRestrictionRule = string | ((addr: { addr: string; type: AddressType }) => boolean)
++export type IPRestrictionRule = IPRule
+ 
+-const IS_CIDR_NOTATION_REGEX = /\/[^/]*$/
+-const parseCidrPrefix = (rule: string, prefix: string, max: number): number => {
+-  if (!/^[0-9]{1,3}$/.test(prefix)) {
+-    throw new TypeError(`Invalid rule: ${rule}`)
+-  }
+-  const parsedPrefix = parseInt(prefix)
+-  if (parsedPrefix > max) {
+-    throw new TypeError(`Invalid rule: ${rule}`)
+-  }
+-  return parsedPrefix
+-}
+-const buildMatcher = (
+-  rules: IPRestrictionRule[]
+-): ((addr: { addr: string; type: AddressType; isIPv4: boolean }) => boolean) => {
+-  const functionRules: IPRestrictionRuleFunction[] = []
+-  const staticRules: Set<string> = new Set()
+-  const staticIPv4Rules: Set<bigint> = new Set()
+-  const staticIPv6Rules: Set<bigint> = new Set()
+-  const cidrRules: [boolean, bigint, bigint][] = []
+-  const registerStaticRule = (rule: string): void => {
+-    const type = distinctRemoteAddr(rule)
+-    if (type === undefined) {
+-      throw new TypeError(`Invalid rule: ${rule}`)
+-    }
+-    if (type === 'IPv4') {
+-      const ipv4binary = convertIPv4ToBinary(rule)
+-      staticRules.add(rule)
+-      staticRules.add(`::ffff:${rule}`)
+-      staticIPv4Rules.add(ipv4binary)
+-      staticIPv6Rules.add((0xffffn << 32n) | ipv4binary)
+-    } else {
+-      const ipv6binary = convertIPv6ToBinary(rule)
+-      const ipv6Addr = convertIPv6BinaryToString(ipv6binary)
+-      staticRules.add(ipv6Addr)
+-      staticIPv6Rules.add(ipv6binary)
+-      if (isIPv4MappedIPv6(ipv6binary)) {
+-        staticRules.add(ipv6Addr.substring(7)) // remove ::ffff: prefix
+-        staticIPv4Rules.add(convertIPv4MappedIPv6ToIPv4(ipv6binary))
+-      }
+-    }
+-  }
+-
+-  for (let rule of rules) {
++const buildMatcher = (rules: IPRestrictionRule[]) => {
++  const functions: IPRuleFunction[] = []
++  const addresses = createAddressMatcher()
++  for (const rule of rules) {
+     if (rule === '*') {
+       return () => true
+-    } else if (typeof rule === 'function') {
+-      functionRules.push(rule)
++    }
++    if (typeof rule === 'function') {
++      functions.push(rule)
+     } else {
+-      if (IS_CIDR_NOTATION_REGEX.test(rule)) {
+-        const separatedRule = rule.split('/')
+-
+-        const addrStr = separatedRule[0]
+-        const type = distinctRemoteAddr(addrStr)
+-        if (type === undefined) {
+-          throw new TypeError(`Invalid rule: ${rule}`)
+-        }
+-
+-        let isIPv4 = type === 'IPv4'
+-        let prefix = parseCidrPrefix(rule, separatedRule[1], isIPv4 ? 32 : 128)
+-
+-        if (isIPv4 ? prefix === 32 : prefix === 128) {
+-          // this rule is a static rule
+-          rule = addrStr
+-        } else {
+-          let addr = (isIPv4 ? convertIPv4ToBinary : convertIPv6ToBinary)(addrStr)
+-          if (type === 'IPv6' && isIPv4MappedIPv6(addr) && prefix >= 96) {
+-            isIPv4 = true
+-            addr = convertIPv4MappedIPv6ToIPv4(addr)
+-            prefix -= 96
+-          }
+-
+-          const mask = ((1n << BigInt(prefix)) - 1n) << BigInt((isIPv4 ? 32 : 128) - prefix)
+-
+-          cidrRules.push([isIPv4, addr & mask, mask] as [boolean, bigint, bigint])
+-          continue
+-        }
++      const [address, prefix] = rule.split('/', 2)
++      if (prefix !== undefined && prefix.length > 3) {
++        throw new TypeError(`Invalid rule: ${rule}`)
+       }
+-
+-      registerStaticRule(rule)
++      addresses.add(rule, address, prefix)
+     }
+   }
+ 
+-  return (remote: {
+-    addr: string
+-    type: AddressType
+-    isIPv4: boolean
+-    binaryAddr?: bigint
+-  }): boolean => {
+-    if (staticRules.has(remote.addr)) {
+-      return true
+-    }
+-    const remoteAddr = (remote.binaryAddr ||= (
+-      remote.isIPv4 ? convertIPv4ToBinary : convertIPv6ToBinary
+-    )(remote.addr))
+-    const remoteIPv4Addr =
+-      remote.isIPv4 || isIPv4MappedIPv6(remoteAddr)
+-        ? remote.isIPv4
+-          ? remoteAddr
+-          : convertIPv4MappedIPv6ToIPv4(remoteAddr)
+-        : undefined
+-    if ((remote.isIPv4 ? staticIPv4Rules : staticIPv6Rules).has(remoteAddr)) {
+-      return true
+-    }
+-    for (const [isIPv4, addr, mask] of cidrRules) {
+-      if (isIPv4) {
+-        if (remoteIPv4Addr === undefined) {
+-          continue
+-        }
+-        if ((remoteIPv4Addr & mask) === addr) {
+-          return true
+-        }
+-        continue
+-      }
+-      if (remote.isIPv4) {
+-        continue
+-      }
+-      if ((remoteAddr & mask) === addr) {
+-        return true
+-      }
+-    }
+-    for (const rule of functionRules) {
+-      if (rule({ addr: remote.addr, type: remote.type })) {
+-        return true
+-      }
+-    }
+-    return false
+-  }
++  return (remote: { addr: string; type: AddressType; isIPv4: boolean }) =>
++    addresses.matches(remote) ||
++    functions.some((rule) => rule({ addr: remote.addr, type: remote.type }))
+ }
+ 
+ /**
+diff --git a/src/middleware/rate-limiter/index.test.ts b/src/middleware/rate-limiter/index.test.ts
+index 19ce4f3..829de15 100644
+--- a/src/middleware/rate-limiter/index.test.ts
++++ b/src/middleware/rate-limiter/index.test.ts
+@@ -168,3 +168,115 @@ describe('rateLimiter', () => {
+     expect(increment.mock.calls).toEqual(Array(3).fill(['shared', 1500]))
+   })
+ })
++
++describe('rateLimiter client addresses', () => {
++  const limits = { limit: 1, windowMs: 60_000 }
++  const clientApp = (overrides: Partial<RateLimiterOptions> = {}) => {
++    const app = new Hono()
++    app.use(rateLimiter({ ...limits, getConnInfo: (c) => c.env.ip, ...overrides }))
++    app.get('/', (c) => c.text(c.get('rateLimit') ? 'counted' : 'trusted'))
++    return (ip: string) => app.request('/', {}, { ip })
++  }
++
++  it.each<NonNullable<RateLimiterOptions['getConnInfo']>>([
++    (c) => String(c.env.ip),
++    (c) => ({ remote: { address: c.env.ip } }),
++  ])('counts each reported address independently', async (getConnInfo) => {
++    const request = clientApp({ getConnInfo })
++    expect((await request('10.0.0.1')).status).toBe(200)
++    expect((await request('10.0.0.1')).status).toBe(429)
++    expect((await request('::1')).status).toBe(200)
++    expect((await request('::1')).status).toBe(429)
++  })
++
++  it('requires an address source for the default key or an allow list', () => {
++    expect(() => rateLimiter(limits)).toThrow(TypeError)
++    expect(() => rateLimiter({ ...options, allowList: [] })).toThrow(TypeError)
++  })
++
++  it.each([
++    '10.0.0.0/33',
++    '::1/129',
++    '192.168.1.1/abc',
++    '1.2.3',
++    'not-an-ip',
++    '256.0.0.1/24',
++    '1.2.3.4/',
++    '::1/-1',
++    '::1/1.5',
++    '::1/1/2',
++  ])('rejects invalid rule %s at creation even after a wildcard', (rule) => {
++    expect(() => clientApp({ allowList: ['*', rule] })).toThrow(
++      new TypeError(`Invalid rule: ${rule}`)
++    )
++  })
++
++  it('rejects malformed IPv6 addresses at creation', () => {
++    expect(() => clientApp({ allowList: ['2001:::1'] })).toThrow(TypeError)
++  })
++
++  it.each([
++    ['10.0.0.1', '0:0:0:0:0:FFFF:0A00:0001', '::a00:1'],
++    ['::ffff:10.0.0.1', '10.0.0.1', '10.0.0.2'],
++    ['2001:db8::ab', '2001:0DB8:0000:0000:0000:0000:0000:00AB', '2001:db8::ac'],
++    ['192.168.1.192/26', '::ffff:192.168.1.255', '192.168.1.191'],
++    ['2001:db8::/32', '2001:db8:ffff::1', '2001:db9::1'],
++    ['::ffff:172.16.0.0/108', '172.31.255.255', '::ffff:172.32.0.0'],
++    ['::ffff:0:0/96', '255.255.255.255', '::1'],
++    ['::ffff:0:0/95', '::ffff:192.0.2.1', '192.0.2.1'],
++    ['::/0', '::ffff:10.0.0.1', '10.0.0.1'],
++    ['0.0.0.0/0', '0.0.0.0', '::'],
++    ['10.0.0.1/32', '::ffff:10.0.0.1', '10.0.0.2'],
++    ['::ffff:10.0.0.1/128', '10.0.0.1', '10.0.0.2'],
++  ])('matches %s for %s and counts %s', async (rule, trusted, limited) => {
++    const request = clientApp({ allowList: [rule] })
++    expect(await (await request(trusted)).text()).toBe('trusted')
++    expect(await (await request(limited)).text()).toBe('counted')
++  })
++
++  it('uses the connection address for exemptions and the custom key for counting', async () => {
++    const keyGenerator = vi.fn(async () => 'shared')
++    const request = clientApp({ allowList: ['::1', '10.0.0.0/8'], keyGenerator })
++    expect(await (await request('192.0.2.1')).text()).toBe('counted')
++    expect((await request('192.0.2.2')).status).toBe(429)
++    for (const ip of ['::1', '10.0.0.1', '::1']) {
++      const res = await request(ip)
++      expect(await res.text()).toBe('trusted')
++      for (const name of [
++        'RateLimit-Limit',
++        'RateLimit-Remaining',
++        'RateLimit-Reset',
++        'Retry-After',
++      ]) {
++        expect(res.headers.has(name)).toBe(false)
++      }
++    }
++    expect(keyGenerator).toHaveBeenCalledTimes(2)
++  })
++
++  it('passes the original address and reported or inferred type to predicates', async () => {
++    const predicate = vi.fn(({ type }) => type === 'IPv6')
++    const request = clientApp({ allowList: [predicate] })
++    expect(await (await request('10.0.0.1')).text()).toBe('counted')
++    expect(await (await request('::FFFF:0A00:1')).text()).toBe('trusted')
++    const adapterRequest = clientApp({
++      getConnInfo: (c) => ({ remote: { address: c.env.ip, addressType: 'IPv6' } }),
++      allowList: [predicate],
++    })
++    expect(await (await adapterRequest('10.0.0.1')).text()).toBe('trusted')
++    expect(predicate.mock.calls).toEqual([
++      [{ addr: '10.0.0.1', type: 'IPv4' }],
++      [{ addr: '::FFFF:0A00:1', type: 'IPv6' }],
++      [{ addr: '10.0.0.1', type: 'IPv6' }],
++    ])
++  })
++
++  it('bypasses the store for every address with a wildcard', async () => {
++    const increment = vi.fn()
++    const request = clientApp({ store: { increment }, allowList: ['*'] })
++    for (const ip of ['::1', '192.0.2.1']) {
++      expect(await (await request(ip)).text()).toBe('trusted')
++    }
++    expect(increment).not.toHaveBeenCalled()
++  })
++})
+diff --git a/src/middleware/rate-limiter/index.ts b/src/middleware/rate-limiter/index.ts
+index 9af1c40..4ff39ea 100644
+--- a/src/middleware/rate-limiter/index.ts
++++ b/src/middleware/rate-limiter/index.ts
+@@ -3,7 +3,11 @@
+  * Rate limiting middleware for Hono.
+  */
+ import type { Context } from '../../context'
++import type { AddressType, GetConnInfo } from '../../helper/conninfo'
++import type { IPRule, IPRuleFunction } from '../../helper/conninfo/ip-matcher'
++import { createAddressMatcher } from '../../helper/conninfo/ip-matcher'
+ import type { MiddlewareHandler } from '../../types'
++import { distinctRemoteAddr } from '../../utils/ipaddr'
+ 
+ interface RateLimitWindow {
+   count: number
+@@ -25,7 +29,11 @@ export interface RateLimitInfo {
+ export interface RateLimiterOptions {
+   limit: number
+   windowMs: number
+-  keyGenerator: (c: Context) => string | Promise<string>
++  /** Defaults to the client address reported by getConnInfo. */
++  keyGenerator?: (c: Context) => string | Promise<string>
++  getConnInfo?: GetConnInfo | ((c: Context) => string)
++  /** Matching clients skip counting and rate limit headers. Requires getConnInfo. */
++  allowList?: IPRule[]
+   store?: RateLimitStore
+   skip?: (c: Context) => boolean | Promise<boolean>
+   onLimited?: (c: Context, info: RateLimitInfo) => Response | Promise<Response>
+@@ -65,11 +73,53 @@ const createMemoryStore = (): RateLimitStore => {
+   }
+ }
+ 
++const buildAllowMatcher = (rules: IPRule[]) => {
++  const addresses = createAddressMatcher()
++  const predicates: IPRuleFunction[] = []
++  let hasAddresses = false
++  let allowAll = false
++  for (const rule of rules) {
++    if (rule === '*') {
++      allowAll = true
++    } else if (typeof rule === 'function') {
++      predicates.push(rule)
++    } else if (typeof rule === 'string') {
++      const [address, prefix, extra] = rule.split('/', 3)
++      if (extra !== undefined) {
++        throw new TypeError(`Invalid rule: ${rule}`)
++      }
++      addresses.add(rule, address, prefix)
++      hasAddresses = true
++    } else {
++      throw new TypeError(`Invalid rule: ${rule}`)
++    }
++  }
++
++  if (allowAll) {
++    return () => true
++  }
++  return (addr: string | undefined, addressType: AddressType) => {
++    if (addr === undefined) {
++      return false
++    }
++    const family = distinctRemoteAddr(addr)
++    const type = addressType ?? family
++    return (
++      predicates.some((rule) => rule({ addr, type })) ||
++      (hasAddresses &&
++        family !== undefined &&
++        addresses.matches({ addr, isIPv4: family === 'IPv4' }))
++    )
++  }
++}
++
+ /** Limit requests using a fixed window starting with each client's first request. */
+ export const rateLimiter = ({
+   limit,
+   windowMs,
+   keyGenerator,
++  getConnInfo,
++  allowList,
+   store = createMemoryStore(),
+   skip,
+   onLimited = (c) => c.text('Too Many Requests', 429),
+@@ -80,13 +130,33 @@ export const rateLimiter = ({
+   if (!Number.isInteger(windowMs) || windowMs <= 0) {
+     throw new TypeError('windowMs must be a positive integer')
+   }
++  if (!getConnInfo && !keyGenerator) {
++    throw new TypeError('keyGenerator or getConnInfo is required')
++  }
++  if (allowList !== undefined && !getConnInfo) {
++    throw new TypeError('allowList requires getConnInfo')
++  }
++  const isAllowed = allowList?.length ? buildAllowMatcher(allowList) : undefined
++
++  const resolveConnection = !keyGenerator || isAllowed ? getConnInfo : undefined
+ 
+   return async function rateLimiter(c, next) {
+     if (skip && (await skip(c))) {
+       return next()
+     }
+ 
+-    const key = await keyGenerator(c)
++    const connInfo = resolveConnection?.(c)
++    const remote = typeof connInfo === 'string' ? { address: connInfo } : connInfo?.remote
++    if (isAllowed?.(remote?.address, remote?.addressType)) {
++      return next()
++    }
++
++    const key = keyGenerator ? await keyGenerator(c) : remote?.address
++    if (key === undefined) {
++      throw new TypeError(
++        'getConnInfo must report a client address when used as the rate limit key'
++      )
++    }
+     const { count, resetAt } = await store.increment(key, windowMs)
+     const remaining = Math.max(0, limit - count)
+     const reset = Math.max(0, Math.ceil((resetAt - Date.now()) / 1000))

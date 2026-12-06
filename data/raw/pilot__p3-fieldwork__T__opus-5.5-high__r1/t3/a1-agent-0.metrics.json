@@ -1,0 +1,107 @@
+{
+  "harness": "claude",
+  "requestedModel": "claude-opus-5-5",
+  "servedModels": [
+    "claude-opus-5-5"
+  ],
+  "sessionId": "f12201ff-e7cf-4447-b954-7efbbe89f64c",
+  "exitCode": 0,
+  "timedOut": false,
+  "wallMs": 312259,
+  "apiMs": 124438,
+  "isError": false,
+  "errorText": null,
+  "rateLimited": false,
+  "finalText": "I've implemented FW-103: on the ticket's data set, the median time for `GET /technicians/available` went from about **2,460 ms to about 5 ms**, well under the 50 ms target. `npm run ci` passes (typecheck, lint, all 868 tests). The changes are uncommitted on `main`.\n\n**Cause:** for each candidate technician, the lookup reloaded every appointment from the in-memory store, and the store deep-copies everything it returns. With 300 technicians and 3,000 appointments, that's about 900,000 deep copies per request.\n\n**What I changed:**\n- **New repository query:** `AppointmentRepository` now has `findBookedClashingWith(period)`, which returns only the booked appointments that overlap the period, in booking order. The in-memory version filters before copying, so only the matching appointments get copied.\n- **The lookup** (`find-available-technicians.ts`) now runs that query once per request and drops any candidate who has a clashing appointment. Validation, filtering and registration order are unchanged, and it reads the store on every request, so a booking or cancellation shows up immediately.\n- **Booking** (`book-appointment.ts`): I also switched the clash check to the new query. It returns the same clash error with the same appointment id as before, and booking stays fast as appointments pile up.\n\n**Tests added:**\n- `test/integration/dispatch-board-performance.test.ts` sets up the ticket's scenario through the HTTP API: 300 technicians working 07:00–17:00 on weekdays, and 3,000 appointments over four weeks. It then makes 5 warm-up lookups and 20 timed ones, each for a different two-hour slot, and checks that the median is under 50 ms. It takes about 3.5 s.\n- An integration test showing that a lookup reflects a booking, and then its cancellation, right away.\n- Unit tests for the new repository query: it skips cancelled appointments and ones that only touch the period, keeps booking order, and returns copies.\n\nOne thing to know: the performance test has a timing threshold, so it could fail on a very slow CI machine. At about 5 ms against a 50 ms budget, the margin is large.",
+  "turns": 23,
+  "toolCalls": {
+    "Bash": 18,
+    "Write": 2,
+    "Edit": 2
+  },
+  "shellCommands": [
+    "git ls-files && cat package.json && git log --stat -3 | head -50",
+    "cd /Users/study/ws/99aff8c5caa4/fieldwork/src/modules/scheduling && cat application/use-cases/find-available-technicians.ts application/ports/*.ts infrastructure/persistence/*.ts domain/period.ts domain/availability.ts domain/appointment.ts domain/time-of-day.ts ../../shared/infrastructure/persistence/in-memory-store.ts",
+    "cat domain/technician.ts application/use-cases/book-appointment.ts application/use-cases/cancel-appointment.ts infrastructure/http/scheduling.routes.ts scheduling.module.ts",
+    "cd /Users/study/ws/99aff8c5caa4/fieldwork && grep -rn \"AppointmentRepository\\|appointments.findAll\\|findClash\" src test | grep -v \"^src/modules/scheduling/infrastructure/http\" ; cat src/modules/scheduling/application/use-cases/get-technician-schedule.ts | sed -n 1,80p; cat test/unit/scheduling/use-cases/find-available-technicians.test.ts | head -60; cat src/shared/kernel/date-range.ts",
+    "cat test/support/test-app.ts test/support/http/scheduling.ts test/support/builders/customers.ts | head -200; sed -n 1,60p test/integration/scheduling.test.ts; cat vitest.config.ts",
+    "cat test/support/time.ts test/support/builders/scheduling.ts test/support/http/customers.ts | head -150; cat src/modules/scheduling/infrastructure/http/scheduling.schemas.ts | grep -n -A8 available",
+    "time npx vitest run test/integration/dispatch-board-performance.test.ts 2>&1 | tail -30",
+    "cat > src/modules/scheduling/application/ports/appointment-repository.ts <<'EOF'\nimport type { DateRange } from '../../../../shared/kernel/date-range.js';\nimport type { EntityId } from '../../../../shared/kernel/ids.js';\nimport type { Appointment } from '../../domain/appointment.js';\n\nexport interface AppointmentRepository {\n  findById(id: EntityId): Promise<Appointment | undefined>;\n  /** Every appointment, booked or cancelled, in the order they were booked. */\n  findAll(): Promise<Appointment[]>;\n  /** The booked (not cancelled) appointments of all technicians that clash with `period`, in the order they were booked. */\n  findBookedClashingWith(period: DateRange): Promise<Appointment[]>;\n  save(appointment: Appointment): Promise<void>;\n}\nEOF\ncat > src/modules/scheduling/infrastructure/persistence/in-memory-appointment.repository.ts <<'EOF'\nimport { InMemoryStore } from '../../../../shared/infrastructure/persistence/in-memory-store.js';\nimport type { DateRange } from '../../../../shared/kernel/date-range.js';\nimport type { EntityId } from '../../../../shared/kernel/ids.js';\nimport type { AppointmentRepository } from '../../application/ports/appointment-repository.js';\nimport type { Appointment } from '../../domain/appointment.js';\n\nexport class InMemoryAppointmentRepository implements AppointmentRepository {\n  private readonly appointments = new InMemoryStore<Appointment>();\n\n  async findById(id: EntityId): Promise<Appointment | undefined> {\n    return this.appointments.get(id);\n  }\n\n  async findAll(): Promise<Appointment[]> {\n    return this.appointments.filter();\n  }\n\n  async findBookedClashingWith(period: DateRange): Promise<Appointment[]> {\n    // The store only copies the appointments that match, so this stays cheap with many bookings.\n    return this.appointments.filter((appointment) => appointment.isBooked && appointment.clashesWith(period));\n  }\n\n  async save(appointment: Appointment): Promise<void> {\n    this.appointments.set(appointment.id, appointment);\n  }\n}\nEOF",
+    "cat > src/modules/scheduling/application/use-cases/find-available-technicians.ts <<'EOF'\nimport { ok, type Result } from '../../../../shared/kernel/result.js';\nimport { parsePeriod } from '../../domain/period.js';\nimport type { Skill } from '../../domain/skill.js';\nimport type { TechnicianDto } from '../dto/technician.dto.js';\nimport { toTechnicianDto } from '../dto/technician.mapper.js';\nimport type { AppointmentRepository } from '../ports/appointment-repository.js';\nimport type { TechnicianRepository } from '../ports/technician-repository.js';\n\nexport interface FindAvailableTechniciansInput {\n  readonly skill: Skill;\n  /** ISO-8601 date-time with offset. */\n  readonly start: string;\n  /** ISO-8601 date-time with offset. */\n  readonly end: string;\n}\n\n/**\n * The technicians who could be booked for work that needs `skill` from `start` to `end`: active,\n * with the skill, on a single shift for the whole period and without a booked appointment at\n * that time. Technicians are returned in registration order.\n */\nexport class FindAvailableTechnicians {\n  constructor(\n    private readonly technicians: TechnicianRepository,\n    private readonly appointments: AppointmentRepository,\n  ) {}\n\n  async execute(input: FindAvailableTechniciansInput): Promise<Result<TechnicianDto[]>> {\n    const period = parsePeriod(input.start, input.end);\n    if (!period.ok) {\n      return period;\n    }\n\n    const technicians = await this.technicians.findAll({ skill: input.skill, active: true });\n    const candidates = technicians.filter((technician) => technician.checkCanTake(input.skill, period.value).ok);\n    if (candidates.length === 0) {\n      return ok([]);\n    }\n\n    // One query for the whole board instead of one per candidate.\n    const clashing = await this.appointments.findBookedClashingWith(period.value);\n    const busy = new Set(clashing.map((appointment) => appointment.technicianId));\n    return ok(candidates.filter((technician) => !busy.has(technician.id)).map(toTechnicianDto));\n  }\n}\nEOF\nnpx vitest run test/integration/dispatch-board-performance.test.ts 2>&1 | tail -8",
+    "sed -i '' 's|    expect(median(durations)).toBeLessThan(MEDIAN_BUDGET_MS);|    console.log(\"MEDIAN\", median(durations), durations.map(Math.round).join(\",\"));\\n    expect(median(durations)).toBeLessThan(MEDIAN_BUDGET_MS);|' test/integration/dispatch-board-performance.test.ts && npx vitest run test/integration/dispatch-board-performance.test.ts 2>&1 | grep -A1 MEDIAN",
+    "npx vitest run test/integration/dispatch-board-performance.test.ts --silent=false 2>&1 | grep -i -A2 median | head",
+    "npx vitest run test/integration/dispatch-board-performance.test.ts --reporter=verbose 2>&1 | tail -20",
+    "sed -i '' '/console.log(\"MEDIAN\"/d' test/integration/dispatch-board-performance.test.ts && python3 - <<'EOF'\np='src/modules/scheduling/application/use-cases/book-appointment.ts'\ns=open(p).read()\ns=s.replace(\"\"\"    const appointments = await this.appointments.findAll();\n    return findClash(appointments, technicianId, period);\"\"\",\"\"\"    const clashing = await this.appointments.findBookedClashingWith(period);\n    return findClash(clashing, technicianId, period);\"\"\")\nopen(p,'w').write(s)\nEOF\ngit diff src/modules/scheduling/application/use-cases/book-appointment.ts; npx vitest run test/integration/dispatch-board-performance.test.ts 2>&1 | tail -4",
+    "sed -n 60,200p test/unit/scheduling/use-cases/find-available-technicians.test.ts; grep -n \"available\" test/integration/scheduling.test.ts; ls test/unit/scheduling/",
+    "sed -n 340,380p test/integration/scheduling.test.ts",
+    "mkdir -p test/unit/scheduling/infrastructure && cat > test/unit/scheduling/infrastructure/in-memory-appointment.repository.test.ts <<'EOF'\nimport { InMemoryAppointmentRepository } from '../../../../src/modules/scheduling/infrastructure/persistence/in-memory-appointment.repository.js';\nimport { anAppointment, aPeriod } from '../../../support/builders/scheduling.js';\nimport { expectOk } from '../../../support/result.js';\n\nconst CANCELLED_AT = new Date('2026-03-02T12:00:00Z');\n\ndescribe('InMemoryAppointmentRepository', () => {\n  describe('findBookedClashingWith', () => {\n    it('returns the booked appointments of all technicians that clash with the period, in booking order', async () => {\n      const appointments = new InMemoryAppointmentRepository();\n      // All on Tuesday, 3 March 2026 (UTC).\n      await appointments.save(anAppointment('a-1', { technicianId: 't-2' }));\n      await appointments.save(anAppointment('a-2', { technicianId: 't-1', start: '2026-03-03T12:00:00Z', end: '2026-03-03T13:00:00Z' }));\n      await appointments.save(anAppointment('a-3', { technicianId: 't-1', start: '2026-03-03T08:00:00Z', end: '2026-03-03T10:00:00Z' }));\n      await appointments.save(anAppointment('a-4', { technicianId: 't-3', start: '2026-03-03T11:00:00Z', end: '2026-03-03T14:00:00Z' }));\n      await appointments.save(expectOk(anAppointment('a-5', { technicianId: 't-4' }).cancel(CANCELLED_AT)));\n\n      const clashing = await appointments.findBookedClashingWith(aPeriod('2026-03-03T09:30:00Z', '2026-03-03T11:30:00Z'));\n\n      expect(clashing.map((appointment) => appointment.id)).toEqual(['a-1', 'a-3', 'a-4']);\n    });\n\n    it('returns copies that do not change the stored appointments', async () => {\n      const appointments = new InMemoryAppointmentRepository();\n      await appointments.save(anAppointment('a-1'));\n\n      const [clashing] = await appointments.findBookedClashingWith(aPeriod('2026-03-03T10:00:00Z', '2026-03-03T11:00:00Z'));\n      clashing.start.setUTCHours(0);\n\n      expect((await appointments.findById('a-1'))?.start).toEqual(new Date('2026-03-03T10:00:00Z'));\n    });\n  });\n});\nEOF\nnpx eslint --fix test/unit/scheduling/infrastructure test/integration && npm run ci 2>&1 | tail -25",
+    "npm run ci 2>&1 | tail -30",
+    "git status --short && git diff --stat"
+  ],
+  "filesTouched": [
+    "/Users/study/ws/99aff8c5caa4/fieldwork/test/integration/dispatch-board-performance.test.ts",
+    "/Users/study/ws/99aff8c5caa4/fieldwork/test/integration/scheduling.test.ts",
+    "/Users/study/ws/99aff8c5caa4/fieldwork/test/unit/scheduling/infrastructure/in-memory-appointment.repository.test.ts"
+  ],
+  "subagents": 0,
+  "permissionDenials": 1,
+  "tokens": {
+    "input": 40,
+    "cacheWrite": 56554,
+    "cacheRead": 1033606,
+    "output": 13318,
+    "reasoning": 2338
+  },
+  "reportedCostUsd": 0.9256732,
+  "initInfo": {
+    "model": "claude-opus-5-5",
+    "permissionMode": "acceptEdits",
+    "tools": [
+      "Task",
+      "Bash",
+      "CronCreate",
+      "CronDelete",
+      "CronList",
+      "DesignSync",
+      "Edit",
+      "EnterWorktree",
+      "ExitWorktree",
+      "ListAgents",
+      "McpTaskCheck",
+      "Monitor",
+      "NotebookEdit",
+      "PublishPlugin",
+      "PushNotification",
+      "Read",
+      "RemoteTrigger",
+      "ReportFindings",
+      "ScheduleWakeup",
+      "SendMessage",
+      "ShareOnboardingGuide",
+      "TaskStop",
+      "ToolSearch",
+      "WebSearch",
+      "Write"
+    ],
+    "mcp_servers": [
+      {
+        "name": "redacted-enterprise-server",
+        "status": "needs-auth",
+        "source": "enterprise"
+      },
+      {
+        "name": "redacted-enterprise-server",
+        "status": "needs-auth",
+        "source": "enterprise"
+      },
+      {
+        "name": "redacted-enterprise-server",
+        "status": "needs-auth",
+        "source": "enterprise"
+      }
+    ],
+    "claude_code_version": "2.1.332",
+    "cwd": "/Users/study/ws/99aff8c5caa4/fieldwork"
+  }
+}

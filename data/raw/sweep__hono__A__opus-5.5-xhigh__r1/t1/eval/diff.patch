@@ -1,0 +1,872 @@
+diff --git a/jsr.json b/jsr.json
+index 8faa57f..9dedf2c 100644
+--- a/jsr.json
++++ b/jsr.json
+@@ -51,6 +51,7 @@
+     "./powered-by": "./src/middleware/powered-by/index.ts",
+     "./pretty-json": "./src/middleware/pretty-json/index.ts",
+     "./request-id": "./src/middleware/request-id/request-id.ts",
++    "./rate-limiter": "./src/middleware/rate-limiter/rate-limiter.ts",
+     "./language": "./src/middleware/language/language.ts",
+     "./secure-headers": "./src/middleware/secure-headers/secure-headers.ts",
+     "./combine": "./src/middleware/combine/index.ts",
+diff --git a/package.json b/package.json
+index f3dd008..380039c 100644
+--- a/package.json
++++ b/package.json
+@@ -265,6 +265,11 @@
+       "import": "./dist/middleware/request-id/index.js",
+       "require": "./dist/cjs/middleware/request-id/index.js"
+     },
++    "./rate-limiter": {
++      "types": "./dist/types/middleware/rate-limiter/index.d.ts",
++      "import": "./dist/middleware/rate-limiter/index.js",
++      "require": "./dist/cjs/middleware/rate-limiter/index.js"
++    },
+     "./language": {
+       "types": "./dist/types/middleware/language/index.d.ts",
+       "import": "./dist/middleware/language/index.js",
+@@ -560,6 +565,9 @@
+       "request-id": [
+         "./dist/types/middleware/request-id"
+       ],
++      "rate-limiter": [
++        "./dist/types/middleware/rate-limiter"
++      ],
+       "language": [
+         "./dist/types/middleware/language"
+       ],
+diff --git a/src/middleware/rate-limiter/index.test.ts b/src/middleware/rate-limiter/index.test.ts
+new file mode 100644
+index 0000000..12efc96
+--- /dev/null
++++ b/src/middleware/rate-limiter/index.test.ts
+@@ -0,0 +1,595 @@
++import type { RateLimitInfo, RateLimiterOptions, RateLimitStore } from '.'
++import { rateLimiter } from '.'
++import type { Context } from '../../context'
++import { Hono } from '../../hono'
++
++const BASE_TIME = new Date('2026-01-01T00:00:00.000Z').getTime()
++
++/** Moves the clock to `ms` milliseconds after `BASE_TIME`. */
++const at = (ms: number) => vi.setSystemTime(BASE_TIME + ms)
++
++const byClientHeader = (c: Context) => c.req.header('x-client') ?? 'anonymous'
++
++const request = (app: Hono, client = 'a', path = '/api/hello') =>
++  app.request(path, { headers: { 'x-client': client } })
++
++const rateLimitHeaders = (res: Response) => ({
++  limit: res.headers.get('RateLimit-Limit'),
++  remaining: res.headers.get('RateLimit-Remaining'),
++  reset: res.headers.get('RateLimit-Reset'),
++  retryAfter: res.headers.get('Retry-After'),
++})
++
++const createApp = (options: Partial<RateLimiterOptions> = {}) => {
++  const app = new Hono()
++  let handlerCalls = 0
++  app.use(
++    '/api/*',
++    rateLimiter({ limit: 2, windowMs: 60_000, keyGenerator: byClientHeader, ...options })
++  )
++  app.get('/api/hello', (c) => {
++    handlerCalls++
++    return c.text('ok')
++  })
++  return { app, handlerCalls: () => handlerCalls }
++}
++
++/** An in-memory store that records its calls, for testing custom stores. */
++const createRecordingStore = () => {
++  const windows = new Map<string, { count: number; resetAt: number }>()
++  const calls: [string, number][] = []
++  const store: RateLimitStore = {
++    async increment(key, windowMs) {
++      calls.push([key, windowMs])
++      const now = Date.now()
++      let window = windows.get(key)
++      if (!window || window.resetAt <= now) {
++        window = { count: 0, resetAt: now + windowMs }
++        windows.set(key, window)
++      }
++      window.count++
++      return { ...window }
++    },
++  }
++  return { store, calls }
++}
++
++describe('Rate Limiter Middleware', () => {
++  beforeEach(() => {
++    vi.useFakeTimers({ toFake: ['Date'] })
++    at(0)
++  })
++
++  afterEach(() => {
++    vi.useRealTimers()
++  })
++
++  describe('Counting', () => {
++    it('Should allow the first `limit` requests and limit the rest', async () => {
++      const { app, handlerCalls } = createApp({ limit: 3 })
++
++      for (let i = 0; i < 3; i++) {
++        const res = await request(app)
++        expect(res.status).toBe(200)
++        expect(await res.text()).toBe('ok')
++      }
++
++      for (let i = 0; i < 2; i++) {
++        const res = await request(app)
++        expect(res.status).toBe(429)
++        expect(res.headers.get('Content-Type')).toMatch(/^text\/plain/)
++        expect(await res.text()).toBe('Too Many Requests')
++      }
++
++      expect(handlerCalls()).toBe(3)
++    })
++
++    it('Should not run later middleware or the handler for a limited request', async () => {
++      const app = new Hono()
++      const calls: string[] = []
++      app.use(rateLimiter({ limit: 1, windowMs: 60_000, keyGenerator: () => 'key' }))
++      app.use(async (_c, next) => {
++        calls.push('middleware')
++        await next()
++      })
++      app.get('/', (c) => {
++        calls.push('handler')
++        return c.text('ok')
++      })
++
++      expect((await app.request('/')).status).toBe(200)
++      expect((await app.request('/')).status).toBe(429)
++      expect(calls).toEqual(['middleware', 'handler'])
++    })
++
++    it('Should keep headers set by earlier middleware on the 429 response', async () => {
++      const app = new Hono()
++      app.use(async (c, next) => {
++        c.header('Access-Control-Allow-Origin', '*')
++        await next()
++      })
++      app.use(rateLimiter({ limit: 1, windowMs: 60_000, keyGenerator: () => 'key' }))
++      app.get('/', (c) => c.text('ok'))
++
++      await app.request('/')
++      const res = await app.request('/')
++      expect(res.status).toBe(429)
++      expect(res.headers.get('Access-Control-Allow-Origin')).toBe('*')
++    })
++
++    it('Should stay limited until the window ends and start a fresh count afterwards', async () => {
++      const { app } = createApp({ limit: 2, windowMs: 60_000 })
++
++      expect((await request(app)).status).toBe(200)
++      at(10_000)
++      expect((await request(app)).status).toBe(200)
++      at(20_000)
++      expect((await request(app)).status).toBe(429)
++      at(59_999)
++      expect((await request(app)).status).toBe(429)
++
++      at(60_000)
++      const res = await request(app)
++      expect(res.status).toBe(200)
++      expect(rateLimitHeaders(res)).toEqual({
++        limit: '2',
++        remaining: '1',
++        reset: '60',
++        retryAfter: null,
++      })
++    })
++
++    it('Should start a new window with the first request after the previous window ended', async () => {
++      const { app } = createApp({ limit: 2, windowMs: 60_000 })
++
++      await request(app)
++      at(90_000)
++      const first = await request(app)
++      expect(rateLimitHeaders(first)).toMatchObject({ remaining: '1', reset: '60' })
++
++      // The new window is [90_000, 150_000), not aligned to the previous one.
++      at(149_999)
++      const second = await request(app)
++      expect(second.status).toBe(200)
++      expect(rateLimitHeaders(second)).toMatchObject({ remaining: '0', reset: '1' })
++      expect((await request(app)).status).toBe(429)
++
++      at(150_000)
++      expect((await request(app)).status).toBe(200)
++    })
++
++    it('Should start the window of each key with its own first request', async () => {
++      const { app } = createApp({ limit: 1, windowMs: 60_000 })
++
++      await request(app, 'a')
++      at(30_000)
++      expect(rateLimitHeaders(await request(app, 'b'))).toMatchObject({ reset: '60' })
++
++      at(60_000)
++      // The window of `a` has ended, the window of `b` has not.
++      expect((await request(app, 'a')).status).toBe(200)
++      expect((await request(app, 'b')).status).toBe(429)
++    })
++
++    it('Should count different keys independently', async () => {
++      const { app } = createApp({ limit: 1 })
++
++      expect((await request(app, 'a')).status).toBe(200)
++      expect((await request(app, 'a')).status).toBe(429)
++      expect((await request(app, 'b')).status).toBe(200)
++      expect((await request(app, 'b')).status).toBe(429)
++      expect((await request(app, 'c')).status).toBe(200)
++    })
++
++    it('Should count different instances independently', async () => {
++      const app = new Hono()
++      const options = { limit: 1, windowMs: 60_000, keyGenerator: () => 'same-key' }
++      app.use('/a', rateLimiter(options))
++      app.use('/b', rateLimiter(options))
++      app.get('/a', (c) => c.text('a'))
++      app.get('/b', (c) => c.text('b'))
++
++      expect((await app.request('/a')).status).toBe(200)
++      expect((await app.request('/b')).status).toBe(200)
++      expect((await app.request('/a')).status).toBe(429)
++      expect((await app.request('/b')).status).toBe(429)
++    })
++
++    it('Should count stacked instances independently', async () => {
++      const app = new Hono()
++      const keyGenerator = () => 'same-key'
++      app.use(rateLimiter({ limit: 3, windowMs: 60_000, keyGenerator }))
++      app.use(rateLimiter({ limit: 2, windowMs: 60_000, keyGenerator }))
++      app.get('/', (c) => c.text('ok'))
++
++      expect((await app.request('/')).status).toBe(200)
++      expect((await app.request('/')).status).toBe(200)
++
++      // Limited by the inner instance (count 3 of 2); the outer one allows it (count 3 of 3).
++      const third = await app.request('/')
++      expect(third.status).toBe(429)
++      expect(third.headers.get('RateLimit-Limit')).toBe('2')
++
++      // Limited by the outer instance (count 4 of 3); the inner one does not run.
++      const fourth = await app.request('/')
++      expect(fourth.status).toBe(429)
++      expect(fourth.headers.get('RateLimit-Limit')).toBe('3')
++    })
++
++    it('Should support an async keyGenerator', async () => {
++      const { app } = createApp({
++        limit: 1,
++        keyGenerator: async (c) => c.req.header('x-client') ?? 'anonymous',
++      })
++
++      expect((await request(app, 'a')).status).toBe(200)
++      expect((await request(app, 'a')).status).toBe(429)
++      expect((await request(app, 'b')).status).toBe(200)
++    })
++
++    it('Should keep counting correctly after expired windows are cleaned up', async () => {
++      const { app } = createApp({ limit: 1, windowMs: 60_000 })
++
++      await request(app, 'a')
++      await request(app, 'b')
++      // The next request drops the expired windows of `a` and `b`.
++      at(60_000)
++      expect(rateLimitHeaders(await request(app, 'c'))).toMatchObject({
++        remaining: '0',
++        reset: '60',
++      })
++      at(60_001)
++      expect((await request(app, 'a')).status).toBe(200)
++      expect((await request(app, 'c')).status).toBe(429)
++    })
++  })
++
++  describe('Headers', () => {
++    it('Should set the rate limit headers on allowed requests', async () => {
++      const { app } = createApp({ limit: 2, windowMs: 60_000 })
++
++      const first = await request(app)
++      expect(rateLimitHeaders(first)).toEqual({
++        limit: '2',
++        remaining: '1',
++        reset: '60',
++        retryAfter: null,
++      })
++
++      at(15_000)
++      const second = await request(app)
++      expect(rateLimitHeaders(second)).toEqual({
++        limit: '2',
++        remaining: '0',
++        reset: '45',
++        retryAfter: null,
++      })
++    })
++
++    it('Should set the rate limit headers and Retry-After on limited requests', async () => {
++      const { app } = createApp({ limit: 1, windowMs: 60_000 })
++
++      await request(app)
++      at(20_000)
++      const res = await request(app)
++      expect(res.status).toBe(429)
++      expect(rateLimitHeaders(res)).toEqual({
++        limit: '1',
++        remaining: '0',
++        reset: '40',
++        retryAfter: '40',
++      })
++    })
++
++    it('Should round the reset up to whole seconds', async () => {
++      const { app } = createApp({ limit: 10, windowMs: 1_500 })
++
++      expect(rateLimitHeaders(await request(app)).reset).toBe('2')
++      at(600)
++      expect(rateLimitHeaders(await request(app)).reset).toBe('1')
++      at(1_499)
++      expect(rateLimitHeaders(await request(app)).reset).toBe('1')
++    })
++
++    it('Should use plain decimal integers as header values', async () => {
++      const { app } = createApp({ limit: 1, windowMs: 123_456 })
++
++      at(0)
++      await request(app)
++      at(789)
++      const res = await request(app)
++      for (const value of Object.values(rateLimitHeaders(res))) {
++        expect(value).toMatch(/^\d+$/)
++      }
++    })
++
++    it('Should set the headers when the handler returns its own Response', async () => {
++      const app = new Hono()
++      app.use(rateLimiter({ limit: 5, windowMs: 60_000, keyGenerator: () => 'key' }))
++      app.get('/raw', () => new Response('raw', { headers: { 'X-Custom': 'yes' } }))
++      app.get('/redirect', () => Response.redirect('http://localhost/elsewhere', 302))
++
++      const raw = await app.request('/raw')
++      expect(raw.status).toBe(200)
++      expect(await raw.text()).toBe('raw')
++      expect(raw.headers.get('X-Custom')).toBe('yes')
++      expect(rateLimitHeaders(raw)).toMatchObject({ limit: '5', remaining: '4', reset: '60' })
++
++      // `Response.redirect()` has immutable headers.
++      const redirect = await app.request('/redirect')
++      expect(redirect.status).toBe(302)
++      expect(redirect.headers.get('Location')).toBe('http://localhost/elsewhere')
++      expect(rateLimitHeaders(redirect)).toMatchObject({ limit: '5', remaining: '3', reset: '60' })
++    })
++
++    it('Should set the headers on error and not found responses', async () => {
++      const app = new Hono()
++      app.use(rateLimiter({ limit: 5, windowMs: 60_000, keyGenerator: () => 'key' }))
++      app.get('/error', () => {
++        throw new Error('boom')
++      })
++      app.onError(() => new Response('error', { status: 500 }))
++
++      const error = await app.request('/error')
++      expect(error.status).toBe(500)
++      expect(rateLimitHeaders(error)).toMatchObject({ limit: '5', remaining: '4' })
++
++      const notFound = await app.request('/missing')
++      expect(notFound.status).toBe(404)
++      expect(rateLimitHeaders(notFound)).toMatchObject({ limit: '5', remaining: '3' })
++    })
++  })
++
++  describe('c.get("rateLimit")', () => {
++    it('Should provide the RateLimitInfo of the request', async () => {
++      const app = new Hono()
++      const infos: RateLimitInfo[] = []
++      app.use(rateLimiter({ limit: 2, windowMs: 60_000, keyGenerator: () => 'key' }))
++      app.get('/', (c) => {
++        const info = c.get('rateLimit')
++        expectTypeOf(info).toEqualTypeOf<RateLimitInfo>()
++        infos.push(info)
++        return c.text('ok')
++      })
++
++      await app.request('/')
++      at(30_000)
++      await app.request('/')
++
++      expect(infos).toEqual([
++        { limit: 2, remaining: 1, reset: 60 },
++        { limit: 2, remaining: 0, reset: 30 },
++      ])
++      expect(Object.keys(infos[0]).sort()).toEqual(['limit', 'remaining', 'reset'])
++    })
++
++    it('Should type c.get("rateLimit") when the middleware is passed to a route', async () => {
++      const app = new Hono<{ Variables: { user: string } }>()
++      app.get('/', rateLimiter({ limit: 2, windowMs: 60_000, keyGenerator: () => 'key' }), (c) => {
++        expectTypeOf(c.get('rateLimit')).toEqualTypeOf<RateLimitInfo>()
++        return c.json(c.get('rateLimit'))
++      })
++
++      const res = await app.request('/')
++      expect(await res.json()).toEqual({ limit: 2, remaining: 1, reset: 60 })
++    })
++  })
++
++  describe('skip', () => {
++    it('Should neither count nor limit skipped requests and set no headers', async () => {
++      const { store, calls } = createRecordingStore()
++      const keyGenerator = vi.fn(byClientHeader)
++      const app = new Hono()
++      app.use(
++        rateLimiter({
++          limit: 1,
++          windowMs: 60_000,
++          keyGenerator,
++          store,
++          skip: (c) => c.req.header('x-skip') === 'yes',
++        })
++      )
++      app.get('/', (c) => c.json({ rateLimit: c.get('rateLimit') ?? null }))
++
++      for (let i = 0; i < 3; i++) {
++        const res = await app.request('/', { headers: { 'x-skip': 'yes' } })
++        expect(res.status).toBe(200)
++        expect(await res.json()).toEqual({ rateLimit: null })
++        expect(rateLimitHeaders(res)).toEqual({
++          limit: null,
++          remaining: null,
++          reset: null,
++          retryAfter: null,
++        })
++      }
++      expect(calls).toEqual([])
++      expect(keyGenerator).not.toHaveBeenCalled()
++
++      const counted = await app.request('/')
++      expect(counted.status).toBe(200)
++      expect(rateLimitHeaders(counted)).toMatchObject({ remaining: '0' })
++      expect((await app.request('/')).status).toBe(429)
++
++      // Skipped requests are never limited, even when the client is over the limit.
++      expect((await app.request('/', { headers: { 'x-skip': 'yes' } })).status).toBe(200)
++    })
++
++    it('Should support an async skip', async () => {
++      const { app } = createApp({ limit: 1, skip: async () => true })
++
++      for (let i = 0; i < 3; i++) {
++        const res = await request(app)
++        expect(res.status).toBe(200)
++        expect(res.headers.get('RateLimit-Limit')).toBeNull()
++      }
++    })
++  })
++
++  describe('onLimited', () => {
++    it('Should use the onLimited response and add the headers', async () => {
++      const onLimited = vi.fn(
++        (_c: Context, info: RateLimitInfo) =>
++          new Response(`Slow down, retry in ${info.reset}s`, { status: 503 })
++      )
++      const { app, handlerCalls } = createApp({ limit: 1, onLimited })
++
++      await request(app)
++      at(5_000)
++      const res = await request(app)
++
++      expect(res.status).toBe(503)
++      expect(await res.text()).toBe('Slow down, retry in 55s')
++      expect(rateLimitHeaders(res)).toEqual({
++        limit: '1',
++        remaining: '0',
++        reset: '55',
++        retryAfter: '55',
++      })
++      expect(onLimited).toHaveBeenCalledTimes(1)
++      expect(onLimited.mock.calls[0][1]).toEqual({ limit: 1, remaining: 0, reset: 55 })
++      expect(handlerCalls()).toBe(1)
++    })
++
++    it('Should support an async onLimited that uses the context', async () => {
++      const { app } = createApp({
++        limit: 1,
++        onLimited: async (c, info) => c.json({ error: 'rate limited', ...info }, 429),
++      })
++
++      await request(app)
++      const res = await request(app)
++
++      expect(res.status).toBe(429)
++      expect(await res.json()).toEqual({ error: 'rate limited', limit: 1, remaining: 0, reset: 60 })
++      expect(rateLimitHeaders(res)).toEqual({
++        limit: '1',
++        remaining: '0',
++        reset: '60',
++        retryAfter: '60',
++      })
++    })
++
++    it('Should add the headers to an onLimited response with immutable headers', async () => {
++      const { app } = createApp({
++        limit: 1,
++        onLimited: () => Response.redirect('http://localhost/limited', 303),
++      })
++
++      await request(app)
++      const res = await request(app)
++
++      expect(res.status).toBe(303)
++      expect(res.headers.get('Location')).toBe('http://localhost/limited')
++      expect(rateLimitHeaders(res)).toEqual({
++        limit: '1',
++        remaining: '0',
++        reset: '60',
++        retryAfter: '60',
++      })
++    })
++  })
++
++  describe('Custom store', () => {
++    it('Should call increment exactly once per counted request with the key and windowMs', async () => {
++      const { store, calls } = createRecordingStore()
++      const { app } = createApp({ limit: 1, windowMs: 30_000, store })
++
++      await request(app, 'a')
++      await request(app, 'a') // limited
++      await request(app, 'b')
++
++      expect(calls).toEqual([
++        ['a', 30_000],
++        ['a', 30_000],
++        ['b', 30_000],
++      ])
++    })
++
++    it('Should rely on the store completely', async () => {
++      const store: RateLimitStore = {
++        increment: () => ({ count: 1, resetAt: Date.now() + 30_500 }),
++      }
++      const { app } = createApp({ limit: 1, windowMs: 60_000, store })
++
++      for (let i = 0; i < 5; i++) {
++        const res = await request(app)
++        expect(res.status).toBe(200)
++        expect(rateLimitHeaders(res)).toMatchObject({ limit: '1', remaining: '0', reset: '31' })
++      }
++    })
++
++    it('Should limit when the store reports a count above the limit', async () => {
++      const store: RateLimitStore = {
++        increment: async () => ({ count: 10, resetAt: Date.now() + 2_000 }),
++      }
++      const { app, handlerCalls } = createApp({ limit: 3, store })
++
++      const res = await request(app)
++      expect(res.status).toBe(429)
++      expect(rateLimitHeaders(res)).toEqual({
++        limit: '3',
++        remaining: '0',
++        reset: '2',
++        retryAfter: '2',
++      })
++      expect(handlerCalls()).toBe(0)
++    })
++
++    it('Should not report a negative reset when the window has already ended', async () => {
++      const store: RateLimitStore = {
++        increment: () => ({ count: 1, resetAt: Date.now() - 5_000 }),
++      }
++      const { app } = createApp({ store })
++
++      expect(rateLimitHeaders(await request(app)).reset).toBe('0')
++    })
++
++    it('Should share the counts of a store between instances', async () => {
++      const { store } = createRecordingStore()
++      const first = createApp({ limit: 2, store }).app
++      const second = createApp({ limit: 2, store }).app
++
++      expect((await request(first)).status).toBe(200)
++      expect((await request(second)).status).toBe(200)
++      expect((await request(first)).status).toBe(429)
++      expect((await request(second)).status).toBe(429)
++    })
++
++    it('Should accept a class implementing RateLimitStore', async () => {
++      class FixedStore implements RateLimitStore {
++        async increment(_key: string, windowMs: number) {
++          return { count: 2, resetAt: Date.now() + windowMs }
++        }
++      }
++      const { app } = createApp({ limit: 1, store: new FixedStore() })
++
++      expect((await request(app)).status).toBe(429)
++    })
++  })
++
++  describe('Options validation', () => {
++    const invalidValues: unknown[] = [0, -1, 1.5, NaN, Infinity, -Infinity, '10', null, undefined]
++
++    it.each(invalidValues)('Should throw a TypeError for limit = %s', (limit) => {
++      expect(() =>
++        rateLimiter({ limit: limit as number, windowMs: 60_000, keyGenerator: () => 'key' })
++      ).toThrow(TypeError)
++    })
++
++    it.each(invalidValues)('Should throw a TypeError for windowMs = %s', (windowMs) => {
++      expect(() =>
++        rateLimiter({ limit: 10, windowMs: windowMs as number, keyGenerator: () => 'key' })
++      ).toThrow(TypeError)
++    })
++
++    it('Should throw a TypeError when keyGenerator is not a function', () => {
++      expect(() =>
++        rateLimiter({ limit: 10, windowMs: 60_000 } as unknown as RateLimiterOptions)
++      ).toThrow(TypeError)
++    })
++
++    it('Should accept positive integers', () => {
++      expect(() => rateLimiter({ limit: 1, windowMs: 1, keyGenerator: () => 'key' })).not.toThrow()
++    })
++  })
++})
+diff --git a/src/middleware/rate-limiter/index.ts b/src/middleware/rate-limiter/index.ts
+new file mode 100644
+index 0000000..46149ed
+--- /dev/null
++++ b/src/middleware/rate-limiter/index.ts
+@@ -0,0 +1,12 @@
++import type { RateLimitVariables } from './rate-limiter'
++export type {
++  RateLimitInfo,
++  RateLimiterOptions,
++  RateLimitStore,
++  RateLimitVariables,
++} from './rate-limiter'
++export { rateLimiter } from './rate-limiter'
++
++declare module '../..' {
++  interface ContextVariableMap extends RateLimitVariables {}
++}
+diff --git a/src/middleware/rate-limiter/rate-limiter.ts b/src/middleware/rate-limiter/rate-limiter.ts
+new file mode 100644
+index 0000000..ccdb98b
+--- /dev/null
++++ b/src/middleware/rate-limiter/rate-limiter.ts
+@@ -0,0 +1,209 @@
++/**
++ * @module
++ * Rate Limiter Middleware for Hono.
++ */
++
++import type { Context } from '../../context'
++import type { MiddlewareHandler } from '../../types'
++
++/**
++ * The rate limit state of a request. Handlers can read it with `c.get('rateLimit')`.
++ */
++export type RateLimitInfo = {
++  /** The configured maximum number of requests per client and window. */
++  limit: number
++  /** `limit` minus the number of requests in the current window, but never below 0. */
++  remaining: number
++  /** Seconds from now until the current window ends. */
++  reset: number
++}
++
++export type RateLimitVariables = {
++  rateLimit: RateLimitInfo
++}
++
++/**
++ * Keeps the request counters of the rate limiter.
++ *
++ * Implement it to share the counters between several server instances, for example in Redis or KV.
++ */
++export interface RateLimitStore {
++  /**
++   * Counts one request for `key`. Returns the count in the current window (including this request)
++   * and the time at which that window ends (epoch milliseconds).
++   */
++  increment(
++    key: string,
++    windowMs: number
++  ): { count: number; resetAt: number } | Promise<{ count: number; resetAt: number }>
++}
++
++export type RateLimiterOptions = {
++  /** Maximum number of requests per client and window. Must be a positive integer. */
++  limit: number
++  /** Window length in milliseconds. Must be a positive integer. */
++  windowMs: number
++  /** Identifies the client. Requests with the same key share one counter. */
++  keyGenerator: (c: Context) => string | Promise<string>
++  /** Where the counters are kept. Defaults to an in-memory store owned by this middleware instance. */
++  store?: RateLimitStore
++  /** When it returns `true`, the request is not counted, never limited, and gets no rate limit headers. */
++  skip?: (c: Context) => boolean | Promise<boolean>
++  /** Builds the response for a limited request. Defaults to `429 Too Many Requests`. */
++  onLimited?: (c: Context, info: RateLimitInfo) => Response | Promise<Response>
++}
++
++type HeaderEntry = [name: string, value: string]
++
++const LIMIT_HEADER = 'RateLimit-Limit'
++
++const assertPositiveInteger = (name: string, value: unknown): void => {
++  // Safe integers keep all header values plain decimal integers.
++  if (!Number.isSafeInteger(value) || (value as number) <= 0) {
++    throw new TypeError(`rateLimiter: \`${name}\` must be a positive integer`)
++  }
++}
++
++/**
++ * Fixed window counters kept in memory. Expired windows are dropped at most once per window
++ * length, so the store does not grow without bound and does not need a timer.
++ */
++const createMemoryStore = (): RateLimitStore => {
++  const windows = new Map<string, { count: number; resetAt: number }>()
++  let nextCleanupAt = 0
++
++  return {
++    increment(key, windowMs) {
++      const now = Date.now()
++      if (now >= nextCleanupAt) {
++        for (const [windowKey, window] of windows) {
++          if (window.resetAt <= now) {
++            windows.delete(windowKey)
++          }
++        }
++        nextCleanupAt = now + windowMs
++      }
++
++      let window = windows.get(key)
++      if (!window || window.resetAt <= now) {
++        window = { count: 0, resetAt: now + windowMs }
++        windows.set(key, window)
++      }
++      window.count++
++      return { count: window.count, resetAt: window.resetAt }
++    },
++  }
++}
++
++/**
++ * Sets `headers` on `res`. Some responses have immutable headers (e.g. `Response.redirect()` or the
++ * result of `fetch()`); those are copied first. Returns the response that carries the headers.
++ */
++const withHeaders = (res: Response, headers: HeaderEntry[]): Response => {
++  try {
++    for (const [name, value] of headers) {
++      res.headers.set(name, value)
++    }
++    return res
++  } catch {
++    const copy = new Response(res.body, res)
++    for (const [name, value] of headers) {
++      copy.headers.set(name, value)
++    }
++    return copy
++  }
++}
++
++/**
++ * Rate Limiter Middleware for Hono.
++ *
++ * Counts the requests of every client (identified by `keyGenerator`) in fixed windows of `windowMs`
++ * milliseconds. Requests beyond `limit` in a window are answered with `429 Too Many Requests` (or the
++ * `onLimited` response) without running the handler. Every counted request gets the
++ * `RateLimit-Limit`, `RateLimit-Remaining` and `RateLimit-Reset` headers; limited requests also get
++ * `Retry-After`.
++ *
++ * The default store keeps the counters in memory, so each server instance (or isolate) counts on
++ * its own. Pass a shared `store` to count across instances.
++ *
++ * @param {RateLimiterOptions} options - The options for the rate limiter middleware.
++ * @param {number} options.limit - Maximum number of requests per client and window.
++ * @param {number} options.windowMs - Window length in milliseconds.
++ * @param {(c: Context) => string | Promise<string>} options.keyGenerator - Identifies the client.
++ * @param {RateLimitStore} [options.store] - Where the counters are kept. Defaults to an in-memory store.
++ * @param {(c: Context) => boolean | Promise<boolean>} [options.skip] - Exempts requests from rate limiting.
++ * @param {(c: Context, info: RateLimitInfo) => Response | Promise<Response>} [options.onLimited] - Builds the response for a limited request.
++ * @returns {MiddlewareHandler} The middleware handler function.
++ * @throws {TypeError} If `limit` or `windowMs` is not a positive integer.
++ *
++ * @example
++ * ```ts
++ * const app = new Hono()
++ *
++ * app.use(
++ *   '/api/*',
++ *   rateLimiter({
++ *     limit: 100, // requests per window and client
++ *     windowMs: 60_000, // 1 minute
++ *     keyGenerator: (c) => c.req.header('x-api-key') ?? 'anonymous',
++ *   })
++ * )
++ *
++ * app.get('/api/hello', (c) => {
++ *   const { remaining } = c.get('rateLimit')
++ *   return c.text(`Hello! ${remaining} requests left in this window.`)
++ * })
++ * ```
++ */
++export const rateLimiter = (
++  options: RateLimiterOptions
++): MiddlewareHandler<{ Variables: RateLimitVariables }> => {
++  const { limit, windowMs, keyGenerator, skip, onLimited } = options
++  assertPositiveInteger('limit', limit)
++  assertPositiveInteger('windowMs', windowMs)
++  if (typeof keyGenerator !== 'function') {
++    throw new TypeError('rateLimiter: `keyGenerator` must be a function')
++  }
++  const store = options.store ?? createMemoryStore()
++
++  return async function rateLimiter(c, next) {
++    if (skip && (await skip(c))) {
++      await next()
++      return
++    }
++
++    const key = await keyGenerator(c)
++    const { count, resetAt } = await store.increment(key, windowMs)
++    const info: RateLimitInfo = {
++      limit,
++      remaining: Math.max(0, limit - count),
++      reset: Math.max(0, Math.ceil((resetAt - Date.now()) / 1000)),
++    }
++    c.set('rateLimit', info)
++
++    const headers: HeaderEntry[] = [
++      [LIMIT_HEADER, String(info.limit)],
++      ['RateLimit-Remaining', String(info.remaining)],
++      ['RateLimit-Reset', String(info.reset)],
++    ]
++
++    if (count > limit) {
++      headers.push(['Retry-After', String(info.reset)])
++      const res = onLimited ? await onLimited(c, info) : c.text('Too Many Requests', 429)
++      return withHeaders(res, headers)
++    }
++
++    for (const [name, value] of headers) {
++      c.header(name, value)
++    }
++    await next()
++
++    // Headers set with `c.header()` are lost when the handler returns a `Response` it created itself.
++    if (!c.res.headers.has(LIMIT_HEADER)) {
++      const res = withHeaders(c.res, headers)
++      if (res !== c.res) {
++        c.res = res
++      }
++    }
++  }
++}

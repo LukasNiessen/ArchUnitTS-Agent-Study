@@ -1,0 +1,339 @@
+diff --git a/src/middleware/ip-restriction/index.ts b/src/middleware/ip-restriction/index.ts
+index 37a9115..9fb3838 100644
+--- a/src/middleware/ip-restriction/index.ts
++++ b/src/middleware/ip-restriction/index.ts
+@@ -4,8 +4,9 @@
+  */
+ 
+ import type { Context, MiddlewareHandler } from '../..'
+-import type { AddressType, GetConnInfo } from '../../helper/conninfo'
++import type { AddressType, ConnInfo, GetConnInfo } from '../../helper/conninfo'
+ import { HTTPException } from '../../http-exception'
++import { getConnInfoOnce } from '../../utils/conninfo'
+ import type { InvalidIPAddressError } from '../../utils/ipaddr'
+ import {
+   convertIPv4MappedIPv6ToIPv4,
+@@ -236,7 +237,7 @@ export const ipRestriction = (
+     })
+ 
+   return async function ipRestriction(c, next) {
+-    const connInfo = getIP(c)
++    const connInfo = getConnInfoOnce<ConnInfo | string>(c, getIP)
+     const addr = typeof connInfo === 'string' ? connInfo : connInfo.remote.address
+     if (!addr) {
+       throw blockError(c)
+diff --git a/src/middleware/logger/index.test.ts b/src/middleware/logger/index.test.ts
+index bc2a198..37af69b 100644
+--- a/src/middleware/logger/index.test.ts
++++ b/src/middleware/logger/index.test.ts
+@@ -74,7 +74,17 @@ describe('Logger by Middleware', () => {
+   })
+ 
+   it('Time in seconds', async () => {
+-    const res = await app.request('http://localhost/seconds')
++    // Fake timers keep the elapsed time exact: a real 1000ms timer may fire after only 999ms
++    // by `Date.now()`, which would be logged as `999ms`.
++    vi.useFakeTimers()
++    let res: Response
++    try {
++      const pending = app.request('http://localhost/seconds')
++      await vi.advanceTimersByTimeAsync(1000)
++      res = await pending
++    } finally {
++      vi.useRealTimers()
++    }
+     expect(res).not.toBeNull()
+     expect(res.status).toBe(200)
+     expect(log.startsWith('--> GET /seconds \x1b[32m200\x1b[0m')).toBe(true)
+@@ -183,7 +193,17 @@ describe('Logger by Middleware in NO_COLOR', () => {
+   })
+ 
+   it('Time in seconds', async () => {
+-    const res = await app.request('http://localhost/seconds')
++    // Fake timers keep the elapsed time exact: a real 1000ms timer may fire after only 999ms
++    // by `Date.now()`, which would be logged as `999ms`.
++    vi.useFakeTimers()
++    let res: Response
++    try {
++      const pending = app.request('http://localhost/seconds')
++      await vi.advanceTimersByTimeAsync(1000)
++      res = await pending
++    } finally {
++      vi.useRealTimers()
++    }
+     expect(res).not.toBeNull()
+     expect(res.status).toBe(200)
+     expect(log.startsWith('--> GET /seconds 200')).toBe(true)
+diff --git a/src/middleware/rate-limiter/index.test.ts b/src/middleware/rate-limiter/index.test.ts
+index 0999c30..8109a60 100644
+--- a/src/middleware/rate-limiter/index.test.ts
++++ b/src/middleware/rate-limiter/index.test.ts
+@@ -3,6 +3,7 @@ import type { RateLimitInfo, RateLimitStore } from '.'
+ import type { Context } from '../../context'
+ import type { AddressType, GetConnInfo } from '../../helper/conninfo'
+ import { Hono } from '../../hono'
++import { ipRestriction } from '../ip-restriction'
+ import type { AllowListEntry } from './allow-list'
+ 
+ const keyFromHeader = (c: { req: { header: (name: string) => string | undefined } }) =>
+@@ -487,6 +488,64 @@ describe('Rate Limiter Middleware', () => {
+       expect((await ipReq(app, '::ffff:10.0.0.1')).status).toBe(429)
+     })
+ 
++    it.each<[string[]]>([
++      [['198.51.100.4', '::ffff:198.51.100.4']],
++      [['::ffff:198.51.100.4', '198.51.100.4', '::FFFF:c633:6404', '0:0:0:0:0:ffff:198.51.100.4']],
++      [['2001:db8::1', '2001:DB8::1', '2001:0db8:0:0:0:0:0:1', '2001:db8:0::0001']],
++    ])('uses one counter for all spellings of %j', async (spellings) => {
++      const increment = vi.fn((_key: string) => ({ count: 1, resetAt: Date.now() + 1000 }))
++      const app = new Hono()
++      app.use(rateLimiter({ limit: spellings.length, windowMs: 1000, getConnInfo: fromHeader }))
++      app.get('/', (c) => c.text('ok'))
++      const keyApp = new Hono()
++      keyApp.use(
++        rateLimiter({ limit: 1, windowMs: 1000, getConnInfo: fromHeader, store: { increment } })
++      )
++      keyApp.get('/', (c) => c.text('ok'))
++
++      for (const ip of spellings) {
++        expect((await ipReq(app, ip)).status).toBe(200)
++        await ipReq(keyApp, ip)
++      }
++      for (const ip of spellings) {
++        expect((await ipReq(app, ip)).status).toBe(429)
++      }
++      const keys = new Set(increment.mock.calls.map(([key]) => key))
++      expect(keys.size).toBe(1)
++    })
++
++    it('keeps separate counters for different addresses', async () => {
++      const app = new Hono()
++      app.use(rateLimiter({ limit: 1, windowMs: 1000, getConnInfo: fromHeader }))
++      app.get('/', (c) => c.text('ok'))
++
++      const ips = ['198.51.100.4', '198.51.100.5', '::198.51.100.4', '2001:db8::1', '2001:db8::1:0']
++      for (const ip of ips) {
++        expect((await ipReq(app, ip)).status).toBe(200)
++      }
++      for (const ip of ips) {
++        expect((await ipReq(app, ip)).status).toBe(429)
++      }
++    })
++
++    it('uses keyGenerator keys exactly as returned', async () => {
++      const increment = vi.fn(() => ({ count: 1, resetAt: Date.now() + 1000 }))
++      const app = new Hono()
++      app.use(rateLimiter({ limit: 1, windowMs: 1000, keyGenerator: fromHeader }))
++      app.get('/', (c) => c.text('ok'))
++      const keyApp = new Hono()
++      keyApp.use(
++        rateLimiter({ limit: 1, windowMs: 1000, keyGenerator: fromHeader, store: { increment } })
++      )
++      keyApp.get('/', (c) => c.text('ok'))
++
++      for (const key of ['1.2.3.4', '::ffff:1.2.3.4', '2001:DB8::1', '2001:db8::1']) {
++        expect((await ipReq(app, key)).status).toBe(200)
++        await ipReq(keyApp, key)
++        expect(increment).toHaveBeenLastCalledWith(key, 1000)
++      }
++    })
++
+     it('uses the reported value as key when it is not an IP address', async () => {
+       const increment = vi.fn(() => ({ count: 1, resetAt: Date.now() + 1000 }))
+       const app = new Hono()
+@@ -717,4 +776,52 @@ describe('Rate Limiter Middleware', () => {
+       expect(keyGenerator).not.toHaveBeenCalled()
+     })
+   })
++
++  describe('getConnInfo lookups', () => {
++    const setup = (getConnInfo: GetConnInfo) => {
++      const app = new Hono()
++      app.use(ipRestriction(getConnInfo, { denyList: ['192.0.2.66'] }))
++      app.use(rateLimiter({ limit: 3, windowMs: 1000, getConnInfo, allowList: ['127.0.0.1'] }))
++      app.use('/login', rateLimiter({ limit: 1, windowMs: 1000, getConnInfo }))
++      app.get('/login', (c) => c.text('ok'))
++      return app
++    }
++
++    it('calls a shared getConnInfo exactly once per request', async () => {
++      let address = '192.0.2.1'
++      const getConnInfo = vi.fn<GetConnInfo>(() => ({ remote: { address } }))
++      const app = setup(getConnInfo)
++      const expectOneCall = async (status: number) => {
++        getConnInfo.mockClear()
++        expect((await app.request('/login')).status).toBe(status)
++        expect(getConnInfo).toHaveBeenCalledTimes(1)
++      }
++
++      await expectOneCall(200) // allowed
++      await expectOneCall(429) // limited by the login limiter
++      await expectOneCall(429) // still limited by the login limiter
++      await expectOneCall(429) // limited by the global limiter
++      address = '127.0.0.1'
++      await expectOneCall(200) // allow-listed by the global limiter
++      address = '192.0.2.66'
++      await expectOneCall(403) // denied by ipRestriction
++    })
++
++    it('calls each of different getConnInfo functions at most once per request', async () => {
++      const a = vi.fn(() => '192.0.2.1')
++      const b = vi.fn(() => '192.0.2.1')
++      const app = new Hono()
++      app.use(ipRestriction(a, {}))
++      app.use(rateLimiter({ limit: 5, windowMs: 1000, getConnInfo: a }))
++      app.use(rateLimiter({ limit: 5, windowMs: 1000, getConnInfo: b }))
++      app.use(rateLimiter({ limit: 5, windowMs: 1000, getConnInfo: b }))
++      app.get('/', (c) => c.text('ok'))
++
++      for (let i = 1; i <= 2; i++) {
++        expect((await app.request('/')).status).toBe(200)
++        expect(a).toHaveBeenCalledTimes(i)
++        expect(b).toHaveBeenCalledTimes(i)
++      }
++    })
++  })
+ })
+diff --git a/src/middleware/rate-limiter/rate-limiter.ts b/src/middleware/rate-limiter/rate-limiter.ts
+index e7f0f98..8cc5bc8 100644
+--- a/src/middleware/rate-limiter/rate-limiter.ts
++++ b/src/middleware/rate-limiter/rate-limiter.ts
+@@ -4,8 +4,9 @@
+  */
+ 
+ import type { Context } from '../../context'
+-import type { GetConnInfo } from '../../helper/conninfo'
++import type { ConnInfo, GetConnInfo } from '../../helper/conninfo'
+ import type { MiddlewareHandler } from '../../types'
++import { getConnInfoOnce } from '../../utils/conninfo'
+ import type { AllowListEntry, Client } from './allow-list'
+ import { clientKey, compileAllowList, createClient } from './allow-list'
+ 
+@@ -206,7 +207,11 @@ export const rateLimiter = (
+   const isAllowListed = allowList?.length ? compileAllowList(allowList) : undefined
+ 
+   const getClient = (c: Context): Client => {
+-    const info = (getConnInfo as NonNullable<typeof getConnInfo>)(c)
++    // Shared with other middleware using the same `getConnInfo`: it runs at most once per request.
++    const info = getConnInfoOnce<ConnInfo | string>(
++      c,
++      getConnInfo as NonNullable<typeof getConnInfo>
++    )
+     if (typeof info === 'string') {
+       return createClient(info, undefined)
+     }
+diff --git a/src/utils/conninfo.test.ts b/src/utils/conninfo.test.ts
+new file mode 100644
+index 0000000..b947094
+--- /dev/null
++++ b/src/utils/conninfo.test.ts
+@@ -0,0 +1,56 @@
++import { Context } from '../context'
++import { getConnInfoOnce } from './conninfo'
++
++const newContext = () => new Context(new Request('http://localhost/'))
++
++describe('getConnInfoOnce', () => {
++  it('calls a function once per context and returns its first result', () => {
++    const c = newContext()
++    const result = { remote: { address: '10.0.0.1' } }
++    const fn = vi.fn(() => result)
++
++    expect(getConnInfoOnce(c, fn)).toBe(result)
++    expect(getConnInfoOnce(c, fn)).toBe(result)
++    expect(fn).toHaveBeenCalledTimes(1)
++    expect(fn).toHaveBeenCalledWith(c)
++  })
++
++  it('calls the function again for another context', () => {
++    const fn = vi.fn(() => '10.0.0.1')
++    getConnInfoOnce(newContext(), fn)
++    getConnInfoOnce(newContext(), fn)
++    expect(fn).toHaveBeenCalledTimes(2)
++  })
++
++  it('keeps the results of different functions apart', () => {
++    const c = newContext()
++    const a = vi.fn(() => 'a')
++    const b = vi.fn(() => 'b')
++
++    expect(getConnInfoOnce(c, a)).toBe('a')
++    expect(getConnInfoOnce(c, b)).toBe('b')
++    expect(getConnInfoOnce(c, a)).toBe('a')
++    expect(getConnInfoOnce(c, b)).toBe('b')
++    expect(a).toHaveBeenCalledTimes(1)
++    expect(b).toHaveBeenCalledTimes(1)
++  })
++
++  it('calls the function without caching when there is no context object', () => {
++    const fn = vi.fn(() => '10.0.0.1')
++    expect(getConnInfoOnce(undefined as unknown as Context, fn)).toBe('10.0.0.1')
++    expect(getConnInfoOnce(undefined as unknown as Context, fn)).toBe('10.0.0.1')
++    expect(fn).toHaveBeenCalledTimes(2)
++  })
++
++  it('rethrows the first error without calling the function again', () => {
++    const c = newContext()
++    const error = new Error('no socket')
++    const fn = vi.fn(() => {
++      throw error
++    })
++
++    expect(() => getConnInfoOnce(c, fn)).toThrow(error)
++    expect(() => getConnInfoOnce(c, fn)).toThrow(error)
++    expect(fn).toHaveBeenCalledTimes(1)
++  })
++})
+diff --git a/src/utils/conninfo.ts b/src/utils/conninfo.ts
+new file mode 100644
+index 0000000..98858c3
+--- /dev/null
++++ b/src/utils/conninfo.ts
+@@ -0,0 +1,47 @@
++/**
++ * Per-request cache for connection info lookups.
++ * @module
++ */
++
++import type { Context } from '../context'
++
++type Outcome = { value: unknown } | { error: unknown }
++
++/**
++ * Results of the `getConnInfo` functions called during a request, per `Context` and per function.
++ * Weak references let the entries go away together with the request's `Context`.
++ */
++const cache = new WeakMap<Context, Map<(c: Context) => unknown, Outcome>>()
++
++/**
++ * Calls `getConnInfo(c)` at most once per request (`Context`) and `getConnInfo` function, so that
++ * middleware sharing one function (e.g. `ipRestriction` and `rateLimiter`) does not repeat a
++ * possibly expensive lookup. Later calls return the first result, or rethrow the first error.
++ */
++export const getConnInfoOnce = <T>(c: Context, getConnInfo: (c: Context) => T): T => {
++  if (typeof c !== 'object' || c === null) {
++    // No request context to attach the result to (e.g. middleware invoked directly).
++    return getConnInfo(c)
++  }
++
++  let results = cache.get(c)
++  if (!results) {
++    results = new Map()
++    cache.set(c, results)
++  }
++
++  let outcome = results.get(getConnInfo)
++  if (!outcome) {
++    try {
++      outcome = { value: getConnInfo(c) }
++    } catch (error) {
++      outcome = { error }
++    }
++    results.set(getConnInfo, outcome)
++  }
++
++  if ('error' in outcome) {
++    throw outcome.error
++  }
++  return outcome.value as T
++}

@@ -1,0 +1,195 @@
+diff --git a/src/modules/notifications/application/incoming-events.ts b/src/modules/notifications/application/incoming-events.ts
+index cb07069..1c2fc36 100644
+--- a/src/modules/notifications/application/incoming-events.ts
++++ b/src/modules/notifications/application/incoming-events.ts
+@@ -14,6 +14,11 @@ export interface WorkOrderScheduled {
+   /** Human-readable, e.g. `WO-000123`. */
+   readonly number: string;
+   readonly customerId: string;
++  readonly technicianName: string;
++  /** ISO-8601 timestamp. */
++  readonly start: string;
++  /** ISO-8601 timestamp. */
++  readonly end: string;
+ }
+ 
+ /** The work on a work order is done. */
+@@ -58,7 +63,14 @@ type FieldKind = 'text' | 'integer' | 'date';
+ 
+ /** The payload fields read from each event, by dot-separated path, and what they must hold. */
+ const REQUIRED_FIELDS: Readonly<Record<IncomingEventType, Readonly<Record<string, FieldKind>>>> = {
+-  'workorders.scheduled': { workOrderId: 'text', number: 'text', customerId: 'text' },
++  'workorders.scheduled': {
++    workOrderId: 'text',
++    number: 'text',
++    customerId: 'text',
++    technicianName: 'text',
++    start: 'text',
++    end: 'text',
++  },
+   'workorders.completed': { id: 'text', number: 'text', customerId: 'text' },
+   'billing.invoice-issued': {
+     invoiceId: 'text',
+diff --git a/src/modules/notifications/application/message-templates.ts b/src/modules/notifications/application/message-templates.ts
+index 899de28..8ffd3e2 100644
+--- a/src/modules/notifications/application/message-templates.ts
++++ b/src/modules/notifications/application/message-templates.ts
+@@ -38,8 +38,8 @@ function workOrderScheduled(payload: WorkOrderScheduled): MessageDraft {
+     audience: { kind: 'customer', customerId: payload.customerId },
+     subject: `Your appointment for ${payload.number} is scheduled`,
+     body:
+-      `Good news: a technician has been scheduled for your work order ${payload.number}. ` +
+-      'We look forward to seeing you.',
++      `Good news: ${payload.technicianName} has been scheduled for your work order ${payload.number} ` +
++      `on ${formatWindow(payload.start, payload.end)}. We look forward to seeing you.`,
+     relatedEntity: { type: 'work-order', id: payload.workOrderId },
+   };
+ }
+@@ -76,6 +76,16 @@ function stockLow(payload: StockLow): MessageDraft {
+   };
+ }
+ 
++/** `YYYY-MM-DD HH:mm-HH:mm UTC` for two ISO-8601 timestamps on the same date. */
++function formatWindow(start: string, end: string): string {
++  const s = new Date(start);
++  const e = new Date(end);
++  const date = s.toISOString().slice(0, 10);
++  const startTime = s.toISOString().slice(11, 16);
++  const endTime = e.toISOString().slice(11, 16);
++  return `${date} ${startTime}-${endTime} UTC`;
++}
++
+ /** `€123.45` for 12345 cents. */
+ function formatEuros(cents: number): string {
+   const sign = cents < 0 ? '-' : '';
+diff --git a/src/modules/workorders/application/use-cases/schedule-work-order.ts b/src/modules/workorders/application/use-cases/schedule-work-order.ts
+index ecac12d..273b31a 100644
+--- a/src/modules/workorders/application/use-cases/schedule-work-order.ts
++++ b/src/modules/workorders/application/use-cases/schedule-work-order.ts
+@@ -53,6 +53,12 @@ export class ScheduleWorkOrder {
+       return booked;
+     }
+     const appointment = booked.value;
++
++    const technicianResult = await this.scheduling.getTechnician(appointment.technicianId);
++    if (!technicianResult.ok) {
++      return technicianResult;
++    }
++
+     const visit: ScheduledVisit = {
+       appointmentId: appointment.id,
+       technicianId: appointment.technicianId,
+@@ -66,7 +72,7 @@ export class ScheduleWorkOrder {
+     }
+ 
+     await this.workOrders.save(scheduled.value);
+-    await this.eventBus.publish(workOrderScheduled(scheduled.value, visit, this.clock.now()));
++    await this.eventBus.publish(workOrderScheduled(scheduled.value, visit, technicianResult.value.name, this.clock.now()));
+     return ok(toWorkOrderDto(scheduled.value));
+   }
+ }
+diff --git a/src/modules/workorders/domain/work-order-events.ts b/src/modules/workorders/domain/work-order-events.ts
+index ebab64d..588cfda 100644
+--- a/src/modules/workorders/domain/work-order-events.ts
++++ b/src/modules/workorders/domain/work-order-events.ts
+@@ -22,6 +22,7 @@ export interface WorkOrderScheduledPayload {
+   readonly siteId: EntityId;
+   readonly appointmentId: EntityId;
+   readonly technicianId: EntityId;
++  readonly technicianName: string;
+   /** ISO-8601 timestamp. */
+   readonly start: string;
+   /** ISO-8601 timestamp. */
+@@ -69,6 +70,7 @@ export function workOrderCreated(workOrder: WorkOrder, occurredAt: Date): WorkOr
+ export function workOrderScheduled(
+   workOrder: WorkOrder,
+   visit: ScheduledVisit,
++  technicianName: string,
+   occurredAt: Date,
+ ): WorkOrderScheduledEvent {
+   return createDomainEvent(
+@@ -80,6 +82,7 @@ export function workOrderScheduled(
+       siteId: workOrder.siteId,
+       appointmentId: visit.appointmentId,
+       technicianId: visit.technicianId,
++      technicianName,
+       start: visit.start.toISOString(),
+       end: visit.end.toISOString(),
+     },
+diff --git a/test/integration/notifications.test.ts b/test/integration/notifications.test.ts
+index 179c9e3..f7f6470 100644
+--- a/test/integration/notifications.test.ts
++++ b/test/integration/notifications.test.ts
+@@ -65,8 +65,8 @@ describe('notifications HTTP API', () => {
+             recipient: setup.customer.email,
+             subject: 'Your appointment for WO-000001 is scheduled',
+             body:
+-              'Good news: a technician has been scheduled for your work order WO-000001. ' +
+-              'We look forward to seeing you.',
++              'Good news: Mara Lindqvist has been scheduled for your work order WO-000001 ' +
++              'on 2026-03-03 10:00-12:00 UTC. We look forward to seeing you.',
+             relatedEntity: { type: 'work-order', id: workOrder.id },
+             createdAt: TEST_NOW,
+             status: 'sent',
+diff --git a/test/integration/workorders.test.ts b/test/integration/workorders.test.ts
+index 2aa5582..34b2a76 100644
+--- a/test/integration/workorders.test.ts
++++ b/test/integration/workorders.test.ts
+@@ -670,6 +670,7 @@ describe('work order events', () => {
+         siteId: site.id,
+         appointmentId: scheduled.appointmentId,
+         technicianId: technician.id,
++        technicianName: technician.name,
+         start: '2026-03-03T10:00:00.000Z',
+         end: '2026-03-03T12:00:00.000Z',
+       },
+diff --git a/test/support/builders/notifications.ts b/test/support/builders/notifications.ts
+index 2185639..f1851c9 100644
+--- a/test/support/builders/notifications.ts
++++ b/test/support/builders/notifications.ts
+@@ -20,7 +20,9 @@ export function messageInput(overrides: Partial<NewMessage> = {}): NewMessage {
+     channel: 'email',
+     recipient: 'facilities@hollis-bakery.example',
+     subject: 'Your appointment for WO-000001 is scheduled',
+-    body: 'Good news: a technician has been scheduled for your work order WO-000001. We look forward to seeing you.',
++    body:
++      'Good news: Mara Lindqvist has been scheduled for your work order WO-000001 ' +
++      'on 2026-03-03 10:00-12:00 UTC. We look forward to seeing you.',
+     relatedEntity: { type: 'work-order', id: 'wo-1' },
+     ...overrides,
+   };
+@@ -59,6 +61,7 @@ export function workOrderScheduledEvent(overrides: PayloadOverrides = {}): Domai
+       siteId: 's-1',
+       appointmentId: 'a-1',
+       technicianId: 't-1',
++      technicianName: 'Mara Lindqvist',
+       start: '2026-03-03T10:00:00.000Z',
+       end: '2026-03-03T12:00:00.000Z',
+       ...overrides,
+diff --git a/test/unit/notifications/use-cases/handle-event.test.ts b/test/unit/notifications/use-cases/handle-event.test.ts
+index dcb259e..b3c8e6f 100644
+--- a/test/unit/notifications/use-cases/handle-event.test.ts
++++ b/test/unit/notifications/use-cases/handle-event.test.ts
+@@ -49,8 +49,8 @@ describe('HandleEvent', () => {
+         recipient: 'facilities@hollis-bakery.example',
+         subject: 'Your appointment for WO-000001 is scheduled',
+         body:
+-          'Good news: a technician has been scheduled for your work order WO-000001. ' +
+-          'We look forward to seeing you.',
++          'Good news: Mara Lindqvist has been scheduled for your work order WO-000001 ' +
++          'on 2026-03-03 10:00-12:00 UTC. We look forward to seeing you.',
+         relatedEntity: { type: 'work-order', id: 'wo-1' },
+         createdAt: TEST_NOW,
+         status: 'sent',
+diff --git a/test/unit/workorders/use-cases/schedule-work-order.test.ts b/test/unit/workorders/use-cases/schedule-work-order.test.ts
+index f42aa1e..549daab 100644
+--- a/test/unit/workorders/use-cases/schedule-work-order.test.ts
++++ b/test/unit/workorders/use-cases/schedule-work-order.test.ts
+@@ -62,6 +62,7 @@ describe('ScheduleWorkOrder', () => {
+           siteId: 's-1',
+           appointmentId: workOrder.appointmentId,
+           technicianId: 't-1',
++          technicianName: 'Mara Lindqvist',
+           start: '2026-03-03T10:00:00.000Z',
+           end: '2026-03-03T12:00:00.000Z',
+         },

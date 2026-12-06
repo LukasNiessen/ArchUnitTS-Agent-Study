@@ -1,0 +1,296 @@
+diff --git a/src/controllers/asset-media.controller.spec.ts b/src/controllers/asset-media.controller.spec.ts
+index 2242f3a..85e9370 100644
+--- a/src/controllers/asset-media.controller.spec.ts
++++ b/src/controllers/asset-media.controller.spec.ts
+@@ -1,3 +1,4 @@
++import { PayloadTooLargeException } from '@nestjs/common';
+ import request from 'supertest';
+ import { AssetMediaController } from 'src/controllers/asset-media.controller.js';
+ import { AssetMediaStatus } from 'src/dtos/asset-media-response.dto.js';
+@@ -45,6 +46,24 @@ describe(AssetMediaController.name, () => {
+   });
+ 
+   describe('POST /assets', () => {
++    it('should return storage quota details when the quota is exceeded', async () => {
++      service.uploadAsset.mockRejectedValue(
++        new PayloadTooLargeException({
++          message: 'Storage quota exceeded',
++          usageInBytes: 8000,
++          quotaInBytes: 10_000,
++        }),
++      );
++
++      const { status, body } = await request(ctx.getHttpServer())
++        .post('/assets')
++        .attach('assetData', assetData, filename)
++        .field(makeUploadDto());
++
++      expect(status).toBe(413);
++      expect(body).toEqual({ message: 'Storage quota exceeded', usageInBytes: 8000, quotaInBytes: 10_000 });
++    });
++
+     it('should accept metadata', async () => {
+       const mobileMetadata = { key: AssetMetadataKey.MobileApp, value: { iCloudId: '123' } };
+       const { status } = await request(ctx.getHttpServer())
+diff --git a/src/controllers/asset-media.controller.ts b/src/controllers/asset-media.controller.ts
+index fbc16b8..ac1e276 100644
+--- a/src/controllers/asset-media.controller.ts
++++ b/src/controllers/asset-media.controller.ts
+@@ -19,6 +19,7 @@ import { type NextFunction, type Request, type Response } from 'express';
+ import { CrossOriginResource, Endpoint, HistoryBuilder } from 'src/decorators.js';
+ import {
+   AssetBulkUploadCheckResponseDto,
++  AssetMediaQuotaExceededResponseDto,
+   AssetMediaResponseDto,
+   AssetMediaStatus,
+ } from 'src/dtos/asset-media-response.dto.js';
+@@ -68,6 +69,11 @@ export class AssetMediaController {
+     description: 'Asset uploaded successfully',
+     type: AssetMediaResponseDto,
+   })
++  @ApiResponse({
++    status: 413,
++    description: 'Storage quota exceeded',
++    type: AssetMediaQuotaExceededResponseDto,
++  })
+   @Endpoint({
+     summary: 'Upload asset',
+     description: 'Uploads a new asset to the server.',
+diff --git a/src/dtos/asset-media-response.dto.ts b/src/dtos/asset-media-response.dto.ts
+index efef356..ba0f22e 100644
+--- a/src/dtos/asset-media-response.dto.ts
++++ b/src/dtos/asset-media-response.dto.ts
+@@ -40,6 +40,12 @@ export class AssetMediaResponseDto extends createZodDto({
+   id: z.uuidv4().describe('Asset media ID'),
+ }) {}
+ 
++export class AssetMediaQuotaExceededResponseDto extends createZodDto({
++  message: z.literal('Storage quota exceeded'),
++  usageInBytes: z.int().min(0).describe('Current storage usage in bytes'),
++  quotaInBytes: z.int().min(0).describe('Storage quota in bytes'),
++}) {}
++
+ export class AssetBulkUploadCheckResponseDto extends createZodDto({
+   results: z.array(AssetBulkUploadCheckResultSchema).describe('Upload check results'),
+ }) {}
+diff --git a/src/repositories/user.repository.ts b/src/repositories/user.repository.ts
+index 4399494..eb9feed 100644
+--- a/src/repositories/user.repository.ts
++++ b/src/repositories/user.repository.ts
+@@ -318,6 +318,19 @@ export class UserRepository {
+       .execute();
+   }
+ 
++  @GenerateSql({ params: [DummyValue.UUID] })
++  async getUsage(id: string): Promise<number> {
++    const { usage } = await this.db
++      .selectFrom('asset')
++      .leftJoin('asset_exif', 'asset_exif.assetId', 'asset.id')
++      .select((eb) => eb.fn.coalesce(eb.fn.sum<number>('asset_exif.fileSizeInByte'), eb.lit(0)).as('usage'))
++      .where('asset.libraryId', 'is', null)
++      .where('asset.ownerId', '=', asUuid(id))
++      .executeTakeFirstOrThrow();
++
++    return usage;
++  }
++
+   @GenerateSql({ params: [DummyValue.UUID] })
+   async syncUsage(id?: string) {
+     const query = this.db
+diff --git a/src/services/asset-media.service.spec.ts b/src/services/asset-media.service.spec.ts
+index a9ff26f..4a25224 100644
+--- a/src/services/asset-media.service.spec.ts
++++ b/src/services/asset-media.service.spec.ts
+@@ -305,7 +305,7 @@ describe(AssetMediaService.name, () => {
+   });
+ 
+   describe('uploadAsset', () => {
+-    it('should throw an error if the quota is exceeded', async () => {
++    it('should reject an upload based on actual usage when the stored usage is too low', async () => {
+       const file = {
+         uuid: 'random-uuid',
+         originalPath: 'fake_path/asset_1.jpeg',
+@@ -316,14 +316,18 @@ describe(AssetMediaService.name, () => {
+       };
+ 
+       mocks.asset.create.mockResolvedValue(assetEntity);
++      mocks.user.getUsage.mockResolvedValue(8000);
+ 
+       await expect(
+         sut.uploadAsset(
+-          { ...authStub.admin, user: { ...authStub.admin.user, quotaSizeInBytes: 42, quotaUsageInBytes: 1 } },
++          { ...authStub.admin, user: { ...authStub.admin.user, quotaSizeInBytes: 10_000, quotaUsageInBytes: 1 } },
+           createDto,
+-          file,
++          { ...file, size: 2001 },
+         ),
+-      ).rejects.toBeInstanceOf(BadRequestException);
++      ).rejects.toMatchObject({
++        response: { message: 'Storage quota exceeded', usageInBytes: 8000, quotaInBytes: 10_000 },
++        status: 413,
++      });
+ 
+       expect(mocks.asset.create).not.toHaveBeenCalled();
+       expect(mocks.asset.remove).not.toHaveBeenCalled();
+@@ -332,7 +336,7 @@ describe(AssetMediaService.name, () => {
+         data: { files: [file.originalPath, undefined] },
+       });
+       expect(mocks.event.emit).not.toHaveBeenCalled();
+-      expect(mocks.user.updateUsage).not.toHaveBeenCalledWith(authStub.user1.user.id, file.size);
++      expect(mocks.user.updateUsage).not.toHaveBeenCalled();
+       expect(mocks.storage.utimes).not.toHaveBeenCalledWith(
+         file.originalPath,
+         expect.any(Date),
+@@ -340,6 +344,57 @@ describe(AssetMediaService.name, () => {
+       );
+     });
+ 
++    it('should accept an upload based on actual usage when the stored usage is too high', async () => {
++      const file = { ...fileStub.photo, size: 2000 };
++      const auth = {
++        ...authStub.admin,
++        user: { ...authStub.admin.user, quotaSizeInBytes: 10_000, quotaUsageInBytes: 20_000 },
++      };
++      mocks.user.getUsage.mockResolvedValue(8000);
++      mocks.asset.create.mockResolvedValue(assetEntity);
++
++      await expect(sut.uploadAsset(auth, createDto, file)).resolves.toEqual({
++        id: assetEntity.id,
++        status: AssetMediaStatus.CREATED,
++      });
++
++      expect(mocks.user.getUsage).toHaveBeenCalledWith(auth.user.id);
++      expect(mocks.asset.create).toHaveBeenCalled();
++    });
++
++    it('should not check usage for a user without a quota', async () => {
++      const file = { ...fileStub.photo, size: 42 };
++      const auth = {
++        ...authStub.admin,
++        user: { ...authStub.admin.user, quotaSizeInBytes: null, quotaUsageInBytes: 20_000 },
++      };
++      mocks.asset.create.mockResolvedValue(assetEntity);
++
++      await expect(sut.uploadAsset(auth, createDto, file)).resolves.toEqual({
++        id: assetEntity.id,
++        status: AssetMediaStatus.CREATED,
++      });
++
++      expect(mocks.user.getUsage).not.toHaveBeenCalled();
++    });
++
++    it('should return a duplicate without checking quota', async () => {
++      const file = { ...fileStub.photo, size: 42 };
++      const auth = {
++        ...authStub.admin,
++        user: { ...authStub.admin.user, quotaSizeInBytes: 10_000, quotaUsageInBytes: 10_000 },
++      };
++      mocks.asset.getUploadAssetIdByChecksum.mockResolvedValue(assetEntity.id);
++
++      await expect(sut.uploadAsset(auth, createDto, file)).resolves.toEqual({
++        id: assetEntity.id,
++        status: AssetMediaStatus.DUPLICATE,
++      });
++
++      expect(mocks.user.getUsage).not.toHaveBeenCalled();
++      expect(mocks.asset.create).not.toHaveBeenCalled();
++    });
++
+     it('should handle a file upload', async () => {
+       const file = {
+         uuid: 'random-uuid',
+diff --git a/src/services/asset-media.service.ts b/src/services/asset-media.service.ts
+index 4e039f9..81c93f6 100644
+--- a/src/services/asset-media.service.ts
++++ b/src/services/asset-media.service.ts
+@@ -1,4 +1,10 @@
+-import { BadRequestException, Injectable, InternalServerErrorException, NotFoundException } from '@nestjs/common';
++import {
++  BadRequestException,
++  Injectable,
++  InternalServerErrorException,
++  NotFoundException,
++  PayloadTooLargeException,
++} from '@nestjs/common';
+ import sanitize from 'sanitize-filename';
+ import { StorageCore } from 'src/cores/storage.core.js';
+ import { Asset, AuthSharedLink } from 'src/database.js';
+@@ -144,7 +150,24 @@ export class AssetMediaService extends BaseService {
+         ids: [auth.user.id],
+       });
+ 
+-      this.requireQuota(auth, file.size);
++      if (auth.user.quotaSizeInBytes !== null) {
++        const duplicateId = await this.assetRepository.getUploadAssetIdByChecksum(auth.user.id, file.checksum);
++        if (duplicateId) {
++          await this.jobRepository.queue({
++            name: JobName.FileDelete,
++            data: { files: [file.originalPath, sidecarFile?.originalPath] },
++          });
++
++          if (auth.sharedLink) {
++            await this.addToSharedLink(auth.sharedLink, duplicateId);
++          }
++
++          this.logger.debug(`Duplicate asset upload rejected: existing asset ${duplicateId}`);
++          return { status: AssetMediaStatus.DUPLICATE, id: duplicateId };
++        }
++      }
++
++      await this.requireQuota(auth, file.size);
+ 
+       if (dto.livePhotoVideoId) {
+         if (auth.sharedLink) {
+@@ -367,9 +390,15 @@ export class AssetMediaService extends BaseService {
+     });
+   }
+ 
+-  private requireQuota(auth: AuthDto, size: number) {
+-    if (auth.user.quotaSizeInBytes !== null && auth.user.quotaSizeInBytes < auth.user.quotaUsageInBytes + size) {
+-      throw new BadRequestException('Quota has been exceeded!');
++  private async requireQuota(auth: AuthDto, size: number) {
++    const quotaInBytes = auth.user.quotaSizeInBytes;
++    if (quotaInBytes === null) {
++      return;
++    }
++
++    const usageInBytes = await this.userRepository.getUsage(auth.user.id);
++    if (usageInBytes + size > quotaInBytes) {
++      throw new PayloadTooLargeException({ message: 'Storage quota exceeded', usageInBytes, quotaInBytes });
+     }
+   }
+ }
+diff --git a/test/medium/specs/repositories/user.repository.spec.ts b/test/medium/specs/repositories/user.repository.spec.ts
+index b8847b8..df403a8 100644
+--- a/test/medium/specs/repositories/user.repository.spec.ts
++++ b/test/medium/specs/repositories/user.repository.spec.ts
+@@ -22,6 +22,29 @@ beforeAll(async () => {
+ });
+ 
+ describe(UserRepository.name, () => {
++  describe('getUsage', () => {
++    it('should return the total size of uploaded assets for the user', async () => {
++      const { ctx, sut } = setup();
++      const { user } = await ctx.newUser();
++      const { user: otherUser } = await ctx.newUser();
++      const { asset: asset1 } = await ctx.newAsset({ ownerId: user.id });
++      const { asset: asset2 } = await ctx.newAsset({ ownerId: user.id });
++      const { asset: otherAsset } = await ctx.newAsset({ ownerId: otherUser.id });
++      await ctx.newExif({ assetId: asset1.id, fileSizeInByte: 3000 });
++      await ctx.newExif({ assetId: asset2.id, fileSizeInByte: 5000 });
++      await ctx.newExif({ assetId: otherAsset.id, fileSizeInByte: 13_000 });
++
++      await expect(sut.getUsage(user.id)).resolves.toBe(8000);
++    });
++
++    it('should return zero for a user without uploaded assets', async () => {
++      const { ctx, sut } = setup();
++      const { user } = await ctx.newUser();
++
++      await expect(sut.getUsage(user.id)).resolves.toBe(0);
++    });
++  });
++
+   describe('getAdminIds', () => {
+     it('should return every admin that is not deleted', async () => {
+       const { ctx, sut } = setup();

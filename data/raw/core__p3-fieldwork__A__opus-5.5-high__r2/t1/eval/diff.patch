@@ -1,0 +1,1817 @@
+diff --git a/src/modules/inventory/application/dto/kit.dto.ts b/src/modules/inventory/application/dto/kit.dto.ts
+new file mode 100644
+index 0000000..d21f92d
+--- /dev/null
++++ b/src/modules/inventory/application/dto/kit.dto.ts
+@@ -0,0 +1,27 @@
++export interface KitItemDto {
++  readonly sku: string;
++  readonly quantity: number;
++}
++
++export interface KitDto {
++  readonly id: string;
++  readonly name: string;
++  /** In the order they were given when the kit was created. */
++  readonly items: KitItemDto[];
++  readonly active: boolean;
++}
++
++/** A request to reserve every part of a kit at one location. */
++export interface KitReservationRequestDto {
++  readonly kitId: string;
++  readonly locationId: string;
++  /** What the stock is reserved for, typically a work-order id. */
++  readonly reference: string;
++}
++
++/** A part of a kit that the location does not have enough available units of. */
++export interface KitShortageDto {
++  readonly sku: string;
++  readonly requested: number;
++  readonly available: number;
++}
+diff --git a/src/modules/inventory/application/dto/kit.mapper.ts b/src/modules/inventory/application/dto/kit.mapper.ts
+new file mode 100644
+index 0000000..1f92a85
+--- /dev/null
++++ b/src/modules/inventory/application/dto/kit.mapper.ts
+@@ -0,0 +1,11 @@
++import type { Kit } from '../../domain/kit.js';
++import type { KitDto } from './kit.dto.js';
++
++export function toKitDto(kit: Kit): KitDto {
++  return {
++    id: kit.id,
++    name: kit.name,
++    items: kit.items.map(({ sku, quantity }) => ({ sku, quantity })),
++    active: kit.active,
++  };
++}
+diff --git a/src/modules/inventory/application/inventory-api.ts b/src/modules/inventory/application/inventory-api.ts
+index 5e4aee4..a6a658d 100644
+--- a/src/modules/inventory/application/inventory-api.ts
++++ b/src/modules/inventory/application/inventory-api.ts
+@@ -1,11 +1,13 @@
+ import type { EntityId } from '../../../shared/kernel/ids.js';
+ import type { Result } from '../../../shared/kernel/result.js';
++import type { KitReservationRequestDto } from './dto/kit.dto.js';
+ import type { PartDto, PartPriceDto } from './dto/part.dto.js';
+ import type { ReservationDto, ReservationRequestDto } from './dto/reservation.dto.js';
+ import type { ConsumeReservation } from './use-cases/consume-reservation.js';
+ import type { GetPart } from './use-cases/get-part.js';
+ import type { GetPartPrices } from './use-cases/get-part-prices.js';
+ import type { ReleaseReservation } from './use-cases/release-reservation.js';
++import type { ReserveKit } from './use-cases/reserve-kit.js';
+ import type { ReserveStock } from './use-cases/reserve-stock.js';
+ 
+ /** What other modules may ask of the inventory module. SKUs are matched ignoring case. */
+@@ -18,6 +20,14 @@ export interface InventoryApi {
+    * that is not a positive whole number and `CONFLICT` when fewer units are available.
+    */
+   reserve(request: ReservationRequestDto): Promise<Result<ReservationDto>>;
++  /**
++   * Reserves every part of a kit at a location for `request.reference`, all or nothing: one
++   * reservation per kit item, in the kit's item order. Fails with `NOT_FOUND` for an unknown kit or
++   * location, `INVALID_STATE` if a part of the kit has been deactivated and `CONFLICT` if any part
++   * lacks available units, listing every short part in `details.shortages` as
++   * `{ sku, requested, available }`. Nothing is reserved when it fails.
++   */
++  reserveKit(request: KitReservationRequestDto): Promise<Result<ReservationDto[]>>;
+   /** Takes the reserved units out of stock. Fails with `INVALID_STATE` unless the reservation is active. */
+   consume(reservationId: EntityId): Promise<Result<ReservationDto>>;
+   /** Makes the reserved units available again. Fails with `INVALID_STATE` unless the reservation is active. */
+@@ -36,6 +46,7 @@ export class InventoryFacade implements InventoryApi {
+     private readonly reserveStockUseCase: ReserveStock,
+     private readonly consumeReservationUseCase: ConsumeReservation,
+     private readonly releaseReservationUseCase: ReleaseReservation,
++    private readonly reserveKitUseCase: ReserveKit,
+   ) {}
+ 
+   getPart(sku: string): Promise<Result<PartDto>> {
+@@ -46,6 +57,10 @@ export class InventoryFacade implements InventoryApi {
+     return this.reserveStockUseCase.execute(request);
+   }
+ 
++  reserveKit(request: KitReservationRequestDto): Promise<Result<ReservationDto[]>> {
++    return this.reserveKitUseCase.execute(request);
++  }
++
+   consume(reservationId: EntityId): Promise<Result<ReservationDto>> {
+     return this.consumeReservationUseCase.execute({ reservationId });
+   }
+diff --git a/src/modules/inventory/application/ports/kit-repository.ts b/src/modules/inventory/application/ports/kit-repository.ts
+new file mode 100644
+index 0000000..38bbfc4
+--- /dev/null
++++ b/src/modules/inventory/application/ports/kit-repository.ts
+@@ -0,0 +1,9 @@
++import type { EntityId } from '../../../../shared/kernel/ids.js';
++import type { Kit } from '../../domain/kit.js';
++
++export interface KitRepository {
++  findById(id: EntityId): Promise<Kit | undefined>;
++  /** All kits in the order they were created. */
++  findAll(): Promise<Kit[]>;
++  save(kit: Kit): Promise<void>;
++}
+diff --git a/src/modules/inventory/application/use-cases/create-kit.ts b/src/modules/inventory/application/use-cases/create-kit.ts
+new file mode 100644
+index 0000000..8bbb2be
+--- /dev/null
++++ b/src/modules/inventory/application/use-cases/create-kit.ts
+@@ -0,0 +1,44 @@
++import type { IdGenerator } from '../../../../shared/kernel/id-generator.js';
++import { err, ok, type Result } from '../../../../shared/kernel/result.js';
++import { kitPartsUnavailable } from '../../domain/inventory-errors.js';
++import { Kit, type NewKitItem } from '../../domain/kit.js';
++import type { KitDto } from '../dto/kit.dto.js';
++import { toKitDto } from '../dto/kit.mapper.js';
++import type { KitRepository } from '../ports/kit-repository.js';
++import type { PartRepository } from '../ports/part-repository.js';
++
++export interface CreateKitInput {
++  readonly name: string;
++  readonly items: readonly NewKitItem[];
++}
++
++/**
++ * Defines a kit of parts for recurring jobs. Fails with `VALIDATION` for a malformed kit and with
++ * `NOT_FOUND`, listing the SKUs in `details.skus`, if any part does not exist or is deactivated.
++ */
++export class CreateKit {
++  constructor(
++    private readonly kits: KitRepository,
++    private readonly parts: PartRepository,
++    private readonly idGenerator: IdGenerator,
++  ) {}
++
++  async execute(input: CreateKitInput): Promise<Result<KitDto>> {
++    const created = Kit.create(this.idGenerator.nextId(), input);
++    if (!created.ok) {
++      return created;
++    }
++    const kit = created.value;
++
++    const activeSkus = new Set(
++      (await this.parts.findBySkus(kit.skus)).filter((part) => part.active).map((part) => part.sku),
++    );
++    const unavailable = kit.skus.filter((sku) => !activeSkus.has(sku));
++    if (unavailable.length > 0) {
++      return err(kitPartsUnavailable(unavailable));
++    }
++
++    await this.kits.save(kit);
++    return ok(toKitDto(kit));
++  }
++}
+diff --git a/src/modules/inventory/application/use-cases/get-kit.ts b/src/modules/inventory/application/use-cases/get-kit.ts
+new file mode 100644
+index 0000000..efff50f
+--- /dev/null
++++ b/src/modules/inventory/application/use-cases/get-kit.ts
+@@ -0,0 +1,22 @@
++import type { EntityId } from '../../../../shared/kernel/ids.js';
++import { err, ok, type Result } from '../../../../shared/kernel/result.js';
++import { kitNotFound } from '../../domain/inventory-errors.js';
++import type { KitDto } from '../dto/kit.dto.js';
++import { toKitDto } from '../dto/kit.mapper.js';
++import type { KitRepository } from '../ports/kit-repository.js';
++
++export interface GetKitInput {
++  readonly kitId: EntityId;
++}
++
++export class GetKit {
++  constructor(private readonly kits: KitRepository) {}
++
++  async execute(input: GetKitInput): Promise<Result<KitDto>> {
++    const kit = await this.kits.findById(input.kitId);
++    if (!kit) {
++      return err(kitNotFound(input.kitId));
++    }
++    return ok(toKitDto(kit));
++  }
++}
+diff --git a/src/modules/inventory/application/use-cases/list-kits.ts b/src/modules/inventory/application/use-cases/list-kits.ts
+new file mode 100644
+index 0000000..fc7e048
+--- /dev/null
++++ b/src/modules/inventory/application/use-cases/list-kits.ts
+@@ -0,0 +1,14 @@
++import { ok, type Result } from '../../../../shared/kernel/result.js';
++import type { KitDto } from '../dto/kit.dto.js';
++import { toKitDto } from '../dto/kit.mapper.js';
++import type { KitRepository } from '../ports/kit-repository.js';
++
++/** Lists all kits in the order they were created. */
++export class ListKits {
++  constructor(private readonly kits: KitRepository) {}
++
++  async execute(): Promise<Result<KitDto[]>> {
++    const kits = await this.kits.findAll();
++    return ok(kits.map(toKitDto));
++  }
++}
+diff --git a/src/modules/inventory/application/use-cases/reserve-kit.ts b/src/modules/inventory/application/use-cases/reserve-kit.ts
+new file mode 100644
+index 0000000..ad80270
+--- /dev/null
++++ b/src/modules/inventory/application/use-cases/reserve-kit.ts
+@@ -0,0 +1,118 @@
++import type { Clock } from '../../../../shared/kernel/clock.js';
++import type { EventBus } from '../../../../shared/kernel/event-bus.js';
++import type { IdGenerator } from '../../../../shared/kernel/id-generator.js';
++import type { EntityId } from '../../../../shared/kernel/ids.js';
++import { err, ok, type Result } from '../../../../shared/kernel/result.js';
++import {
++  insufficientKitStock,
++  kitNotFound,
++  kitPartsInactive,
++  type KitShortage,
++  locationNotFound,
++  partsNotFound,
++} from '../../domain/inventory-errors.js';
++import { stockLow } from '../../domain/inventory-events.js';
++import type { Part } from '../../domain/part.js';
++import { Reservation } from '../../domain/reservation.js';
++import type { Sku } from '../../domain/sku.js';
++import { StockLevel } from '../../domain/stock-level.js';
++import type { ReservationDto } from '../dto/reservation.dto.js';
++import { toReservationDto } from '../dto/reservation.mapper.js';
++import type { KitRepository } from '../ports/kit-repository.js';
++import type { PartRepository } from '../ports/part-repository.js';
++import type { ReservationRepository } from '../ports/reservation-repository.js';
++import type { StockLevelRepository } from '../ports/stock-level-repository.js';
++import type { StockLocationRepository } from '../ports/stock-location-repository.js';
++
++export interface ReserveKitInput {
++  readonly kitId: EntityId;
++  readonly locationId: EntityId;
++  readonly reference: string;
++}
++
++/**
++ * Reserves every part of a kit at one location, all or nothing: one reservation per kit item, in
++ * the kit's item order. Fails with `NOT_FOUND` for an unknown kit or location, `INVALID_STATE` if
++ * a part of the kit has been deactivated, and `CONFLICT` if the location lacks available units of
++ * any part; `details.shortages` then lists every short part. Nothing is reserved when it fails.
++ * Publishes `inventory.stock-low` for every part left below its reorder point.
++ */
++export class ReserveKit {
++  constructor(
++    private readonly kits: KitRepository,
++    private readonly parts: PartRepository,
++    private readonly locations: StockLocationRepository,
++    private readonly stockLevels: StockLevelRepository,
++    private readonly reservations: ReservationRepository,
++    private readonly idGenerator: IdGenerator,
++    private readonly clock: Clock,
++    private readonly eventBus: EventBus,
++  ) {}
++
++  async execute(input: ReserveKitInput): Promise<Result<ReservationDto[]>> {
++    const kit = await this.kits.findById(input.kitId);
++    if (!kit) {
++      return err(kitNotFound(input.kitId));
++    }
++    const location = await this.locations.findById(input.locationId);
++    if (!location) {
++      return err(locationNotFound(input.locationId));
++    }
++
++    const partsBySku = new Map<Sku, Part>((await this.parts.findBySkus(kit.skus)).map((part) => [part.sku, part]));
++    const missing = kit.skus.filter((sku) => !partsBySku.has(sku));
++    if (missing.length > 0) {
++      return err(partsNotFound(missing));
++    }
++    const inactive = kit.skus.filter((sku) => !partsBySku.get(sku)?.active);
++    if (inactive.length > 0) {
++      return err(kitPartsInactive(kit.id, inactive));
++    }
++
++    // Work out every new stock level before saving any of them, so that a shortage leaves stock untouched.
++    const newLevels: StockLevel[] = [];
++    const shortages: KitShortage[] = [];
++    for (const item of kit.items) {
++      const level = (await this.stockLevels.find(item.sku, location.id)) ?? StockLevel.empty(item.sku, location.id);
++      const reserved = level.reserve(item.quantity);
++      if (reserved.ok) {
++        newLevels.push(reserved.value);
++      } else if (reserved.error.code === 'CONFLICT') {
++        shortages.push({ sku: item.sku, requested: item.quantity, available: level.available });
++      } else {
++        return reserved;
++      }
++    }
++    if (shortages.length > 0) {
++      return err(insufficientKitStock(kit.id, location.id, shortages));
++    }
++
++    const now = this.clock.now();
++    const newReservations: Reservation[] = [];
++    for (const item of kit.items) {
++      const created = Reservation.create(
++        this.idGenerator.nextId(),
++        { sku: item.sku, locationId: location.id, qty: item.quantity, reference: input.reference },
++        now,
++      );
++      if (!created.ok) {
++        return created;
++      }
++      newReservations.push(created.value);
++    }
++
++    for (const level of newLevels) {
++      await this.stockLevels.save(level);
++    }
++    for (const reservation of newReservations) {
++      await this.reservations.save(reservation);
++    }
++    for (const level of newLevels) {
++      const part = partsBySku.get(level.sku);
++      if (part?.needsReorder(level.available)) {
++        await this.eventBus.publish(stockLow(part, location, level, now));
++      }
++    }
++    return ok(newReservations.map(toReservationDto));
++  }
++}
+diff --git a/src/modules/inventory/domain/inventory-errors.ts b/src/modules/inventory/domain/inventory-errors.ts
+index fe504a6..b70c6ec 100644
+--- a/src/modules/inventory/domain/inventory-errors.ts
++++ b/src/modules/inventory/domain/inventory-errors.ts
+@@ -56,6 +56,43 @@ export function insufficientReservedStock(shortfall: StockShortfall, reserved: n
+   );
+ }
+ 
++export interface KitShortage {
++  readonly sku: Sku;
++  readonly requested: number;
++  readonly available: number;
++}
++
++export function kitNotFound(kitId: EntityId): DomainError {
++  return DomainError.notFound(`Kit ${kitId} not found`, { kitId });
++}
++
++/** Kits may only list parts that exist and are active. */
++export function kitPartsUnavailable(skus: readonly Sku[]): DomainError {
++  return DomainError.notFound(`Parts not found or deactivated: ${skus.join(', ')}`, { skus });
++}
++
++export function kitPartsInactive(kitId: EntityId, skus: readonly Sku[]): DomainError {
++  return DomainError.invalidState(
++    `Kit ${kitId} contains deactivated parts and cannot be reserved: ${skus.join(', ')}`,
++    { kitId, skus },
++  );
++}
++
++export function insufficientKitStock(
++  kitId: EntityId,
++  locationId: EntityId,
++  shortages: readonly KitShortage[],
++): DomainError {
++  const listed = shortages
++    .map(({ sku, requested, available }) => `${sku} (requested ${requested}, available ${available})`)
++    .join(', ');
++  return DomainError.conflict(`Not enough stock at location ${locationId} for kit ${kitId}: ${listed}`, {
++    kitId,
++    locationId,
++    shortages,
++  });
++}
++
+ export function transferToSameLocation(locationId: EntityId): DomainError {
+   return DomainError.validation('Stock cannot be transferred to the location it is taken from', {
+     field: 'toLocationId',
+diff --git a/src/modules/inventory/domain/kit.ts b/src/modules/inventory/domain/kit.ts
+new file mode 100644
+index 0000000..fb83c70
+--- /dev/null
++++ b/src/modules/inventory/domain/kit.ts
+@@ -0,0 +1,90 @@
++import { DomainError } from '../../../shared/kernel/errors.js';
++import { requirePositiveInteger, requireText } from '../../../shared/kernel/guards.js';
++import type { EntityId } from '../../../shared/kernel/ids.js';
++import { err, ok, type Result } from '../../../shared/kernel/result.js';
++import { normalizeSku, type Sku } from './sku.js';
++
++export const KIT_NAME_MAX_LENGTH = 100;
++
++export interface NewKitItem {
++  readonly sku: string;
++  readonly quantity: number;
++}
++
++export interface NewKit {
++  readonly name: string;
++  readonly items: readonly NewKitItem[];
++}
++
++export interface KitItem {
++  readonly sku: Sku;
++  readonly quantity: number;
++}
++
++interface KitProps {
++  readonly id: EntityId;
++  readonly name: string;
++  readonly items: readonly KitItem[];
++  readonly active: boolean;
++}
++
++/**
++ * A named list of parts with quantities that recurring jobs always need, e.g. an annual boiler
++ * service. A kit lists every part at most once and keeps its items in the order they were given.
++ * Whether its parts exist and are active is checked by the use cases that work with them.
++ */
++export class Kit {
++  private constructor(private readonly props: KitProps) {}
++
++  static create(id: EntityId, input: NewKit): Result<Kit> {
++    const name = requireText(input.name, 'name', { maxLength: KIT_NAME_MAX_LENGTH });
++    if (!name.ok) {
++      return name;
++    }
++    if (input.items.length === 0) {
++      return err(DomainError.validation('A kit needs at least one item', { field: 'items' }));
++    }
++
++    const items: KitItem[] = [];
++    for (const [index, item] of input.items.entries()) {
++      const rawSku = requireText(item.sku, `items.${index}.sku`, { maxLength: 40 });
++      if (!rawSku.ok) {
++        return rawSku;
++      }
++      const sku = normalizeSku(rawSku.value);
++      if (items.some((existing) => existing.sku === sku)) {
++        return err(
++          DomainError.validation(`SKU ${sku} appears more than once in the kit`, { field: `items.${index}.sku`, sku }),
++        );
++      }
++      const quantity = requirePositiveInteger(item.quantity, `items.${index}.quantity`);
++      if (!quantity.ok) {
++        return quantity;
++      }
++      items.push({ sku, quantity: quantity.value });
++    }
++
++    return ok(new Kit({ id, name: name.value, items, active: true }));
++  }
++
++  get id(): EntityId {
++    return this.props.id;
++  }
++
++  get name(): string {
++    return this.props.name;
++  }
++
++  /** The kit's parts in the order they were given. */
++  get items(): readonly KitItem[] {
++    return this.props.items;
++  }
++
++  get active(): boolean {
++    return this.props.active;
++  }
++
++  get skus(): Sku[] {
++    return this.props.items.map((item) => item.sku);
++  }
++}
+diff --git a/src/modules/inventory/index.ts b/src/modules/inventory/index.ts
+index 5e30135..c889025 100644
+--- a/src/modules/inventory/index.ts
++++ b/src/modules/inventory/index.ts
+@@ -1,3 +1,4 @@
++export type { KitDto, KitItemDto, KitReservationRequestDto, KitShortageDto } from './application/dto/kit.dto.js';
+ export type { PartDto, PartPriceDto } from './application/dto/part.dto.js';
+ export type { ReservationDto, ReservationRequestDto, ReservationStatusDto } from './application/dto/reservation.dto.js';
+ export type { StockLevelDto, StockTransferDto } from './application/dto/stock-level.dto.js';
+diff --git a/src/modules/inventory/infrastructure/http/inventory.routes.ts b/src/modules/inventory/infrastructure/http/inventory.routes.ts
+index e970838..ed00dc9 100644
+--- a/src/modules/inventory/infrastructure/http/inventory.routes.ts
++++ b/src/modules/inventory/infrastructure/http/inventory.routes.ts
+@@ -4,10 +4,13 @@ import { sendResult } from '../../../../shared/infrastructure/http/error-handler
+ import { parseBody, parseParams, parseQuery } from '../../../../shared/infrastructure/http/validation.js';
+ import type { AddPart } from '../../application/use-cases/add-part.js';
+ import type { ConsumeReservation } from '../../application/use-cases/consume-reservation.js';
++import type { CreateKit } from '../../application/use-cases/create-kit.js';
+ import type { CreateLocation } from '../../application/use-cases/create-location.js';
+ import type { DeactivatePart } from '../../application/use-cases/deactivate-part.js';
++import type { GetKit } from '../../application/use-cases/get-kit.js';
+ import type { GetPart } from '../../application/use-cases/get-part.js';
+ import type { GetStockLevel } from '../../application/use-cases/get-stock-level.js';
++import type { ListKits } from '../../application/use-cases/list-kits.js';
+ import type { ListLocations } from '../../application/use-cases/list-locations.js';
+ import type { ListParts } from '../../application/use-cases/list-parts.js';
+ import type { ListStockLevels } from '../../application/use-cases/list-stock-levels.js';
+@@ -18,7 +21,9 @@ import type { TransferStock } from '../../application/use-cases/transfer-stock.j
+ import type { UpdatePartPricing } from '../../application/use-cases/update-part-pricing.js';
+ import {
+   addPartBodySchema,
++  createKitBodySchema,
+   createLocationBodySchema,
++  kitParamsSchema,
+   listLocationsQuerySchema,
+   listPartsQuerySchema,
+   listStockLevelsQuerySchema,
+@@ -46,6 +51,9 @@ export interface InventoryUseCases {
+   readonly reserveStock: ReserveStock;
+   readonly consumeReservation: ConsumeReservation;
+   readonly releaseReservation: ReleaseReservation;
++  readonly createKit: CreateKit;
++  readonly listKits: ListKits;
++  readonly getKit: GetKit;
+ }
+ 
+ export interface InventoryRoutesOptions {
+@@ -139,4 +147,21 @@ export const inventoryRoutes: FastifyPluginAsync<InventoryRoutesOptions> = async
+     const result = await useCases.releaseReservation.execute({ reservationId: id });
+     return sendResult(reply, result);
+   });
++
++  app.post('/kits', async (request, reply) => {
++    const body = parseBody(createKitBodySchema, request);
++    const result = await useCases.createKit.execute(body);
++    return sendResult(reply, result, 201);
++  });
++
++  app.get('/kits', async (_request, reply) => {
++    const result = await useCases.listKits.execute();
++    return sendResult(reply, result);
++  });
++
++  app.get('/kits/:id', async (request, reply) => {
++    const { id } = parseParams(kitParamsSchema, request);
++    const result = await useCases.getKit.execute({ kitId: id });
++    return sendResult(reply, result);
++  });
+ };
+diff --git a/src/modules/inventory/infrastructure/http/inventory.schemas.ts b/src/modules/inventory/infrastructure/http/inventory.schemas.ts
+index a212e3e..594b330 100644
+--- a/src/modules/inventory/infrastructure/http/inventory.schemas.ts
++++ b/src/modules/inventory/infrastructure/http/inventory.schemas.ts
+@@ -80,3 +80,17 @@ export const reserveStockBodySchema = z.object({
+   qty: z.number(),
+   reference: z.string(),
+ });
++
++export const kitParamsSchema = z.object({
++  id: z.string().min(1),
++});
++
++export const createKitBodySchema = z.object({
++  name: z.string(),
++  items: z.array(
++    z.object({
++      sku: z.string(),
++      quantity: z.number(),
++    }),
++  ),
++});
+diff --git a/src/modules/inventory/infrastructure/persistence/in-memory-kit.repository.ts b/src/modules/inventory/infrastructure/persistence/in-memory-kit.repository.ts
+new file mode 100644
+index 0000000..f4b0fce
+--- /dev/null
++++ b/src/modules/inventory/infrastructure/persistence/in-memory-kit.repository.ts
+@@ -0,0 +1,20 @@
++import { InMemoryStore } from '../../../../shared/infrastructure/persistence/in-memory-store.js';
++import type { EntityId } from '../../../../shared/kernel/ids.js';
++import type { KitRepository } from '../../application/ports/kit-repository.js';
++import type { Kit } from '../../domain/kit.js';
++
++export class InMemoryKitRepository implements KitRepository {
++  private readonly kits = new InMemoryStore<Kit>();
++
++  async findById(id: EntityId): Promise<Kit | undefined> {
++    return this.kits.get(id);
++  }
++
++  async findAll(): Promise<Kit[]> {
++    return this.kits.filter();
++  }
++
++  async save(kit: Kit): Promise<void> {
++    this.kits.set(kit.id, kit);
++  }
++}
+diff --git a/src/modules/inventory/inventory.module.ts b/src/modules/inventory/inventory.module.ts
+index dd27aa4..e935949 100644
+--- a/src/modules/inventory/inventory.module.ts
++++ b/src/modules/inventory/inventory.module.ts
+@@ -5,20 +5,25 @@ import type { IdGenerator } from '../../shared/kernel/id-generator.js';
+ import { InventoryFacade, type InventoryApi } from './application/inventory-api.js';
+ import { AddPart } from './application/use-cases/add-part.js';
+ import { ConsumeReservation } from './application/use-cases/consume-reservation.js';
++import { CreateKit } from './application/use-cases/create-kit.js';
+ import { CreateLocation } from './application/use-cases/create-location.js';
+ import { DeactivatePart } from './application/use-cases/deactivate-part.js';
++import { GetKit } from './application/use-cases/get-kit.js';
+ import { GetPart } from './application/use-cases/get-part.js';
+ import { GetPartPrices } from './application/use-cases/get-part-prices.js';
+ import { GetStockLevel } from './application/use-cases/get-stock-level.js';
++import { ListKits } from './application/use-cases/list-kits.js';
+ import { ListLocations } from './application/use-cases/list-locations.js';
+ import { ListParts } from './application/use-cases/list-parts.js';
+ import { ListStockLevels } from './application/use-cases/list-stock-levels.js';
+ import { ReceiveStock } from './application/use-cases/receive-stock.js';
+ import { ReleaseReservation } from './application/use-cases/release-reservation.js';
++import { ReserveKit } from './application/use-cases/reserve-kit.js';
+ import { ReserveStock } from './application/use-cases/reserve-stock.js';
+ import { TransferStock } from './application/use-cases/transfer-stock.js';
+ import { UpdatePartPricing } from './application/use-cases/update-part-pricing.js';
+ import { inventoryRoutes, type InventoryUseCases } from './infrastructure/http/inventory.routes.js';
++import { InMemoryKitRepository } from './infrastructure/persistence/in-memory-kit.repository.js';
+ import { InMemoryPartRepository } from './infrastructure/persistence/in-memory-part.repository.js';
+ import { InMemoryReservationRepository } from './infrastructure/persistence/in-memory-reservation.repository.js';
+ import { InMemoryStockLevelRepository } from './infrastructure/persistence/in-memory-stock-level.repository.js';
+@@ -42,6 +47,7 @@ export function createInventoryModule(deps: InventoryModuleDeps): InventoryModul
+   const locations = new InMemoryStockLocationRepository();
+   const stockLevels = new InMemoryStockLevelRepository();
+   const reservations = new InMemoryReservationRepository();
++  const kits = new InMemoryKitRepository();
+ 
+   const useCases: InventoryUseCases = {
+     addPart: new AddPart(parts),
+@@ -58,7 +64,11 @@ export function createInventoryModule(deps: InventoryModuleDeps): InventoryModul
+     reserveStock: new ReserveStock(parts, locations, stockLevels, reservations, idGenerator, clock, eventBus),
+     consumeReservation: new ConsumeReservation(parts, locations, stockLevels, reservations, clock, eventBus),
+     releaseReservation: new ReleaseReservation(stockLevels, reservations),
++    createKit: new CreateKit(kits, parts, idGenerator),
++    listKits: new ListKits(kits),
++    getKit: new GetKit(kits),
+   };
++  const reserveKit = new ReserveKit(kits, parts, locations, stockLevels, reservations, idGenerator, clock, eventBus);
+   const getPartPrices = new GetPartPrices(parts);
+ 
+   return {
+@@ -68,6 +78,7 @@ export function createInventoryModule(deps: InventoryModuleDeps): InventoryModul
+       useCases.reserveStock,
+       useCases.consumeReservation,
+       useCases.releaseReservation,
++      reserveKit,
+     ),
+     registerRoutes: (app) => {
+       app.register(inventoryRoutes, { useCases });
+diff --git a/src/modules/workorders/application/use-cases/add-kit.ts b/src/modules/workorders/application/use-cases/add-kit.ts
+new file mode 100644
+index 0000000..6c85cba
+--- /dev/null
++++ b/src/modules/workorders/application/use-cases/add-kit.ts
+@@ -0,0 +1,73 @@
++import type { IdGenerator } from '../../../../shared/kernel/id-generator.js';
++import type { EntityId } from '../../../../shared/kernel/ids.js';
++import { err, ok, type Result } from '../../../../shared/kernel/result.js';
++import type { InventoryApi, ReservationDto } from '../../../inventory/index.js';
++import { workOrderNotFound } from '../../domain/work-order-errors.js';
++import type { WorkOrderDto } from '../dto/work-order.dto.js';
++import { toWorkOrderDto } from '../dto/work-order.mapper.js';
++import type { WorkOrderRepository } from '../ports/work-order-repository.js';
++
++export interface AddKitInput {
++  readonly workOrderId: EntityId;
++  readonly kitId: EntityId;
++  readonly locationId: EntityId;
++}
++
++/**
++ * Plans all parts of a kit for a work order that is not yet closed, all or nothing. Inventory
++ * reserves every kit item at the location, referencing the work order, and each reservation
++ * becomes an ordinary part usage, in the kit's item order. Inventory's errors, e.g. for an
++ * unknown kit or too little stock, are passed on unchanged; nothing is reserved then.
++ */
++export class AddKit {
++  constructor(
++    private readonly workOrders: WorkOrderRepository,
++    private readonly inventory: InventoryApi,
++    private readonly idGenerator: IdGenerator,
++  ) {}
++
++  async execute(input: AddKitInput): Promise<Result<WorkOrderDto>> {
++    const workOrder = await this.workOrders.findById(input.workOrderId);
++    if (!workOrder) {
++      return err(workOrderNotFound(input.workOrderId));
++    }
++    const changeable = workOrder.checkCanChangeParts();
++    if (!changeable.ok) {
++      return changeable;
++    }
++
++    const reserved = await this.inventory.reserveKit({
++      kitId: input.kitId,
++      locationId: input.locationId,
++      reference: workOrder.id,
++    });
++    if (!reserved.ok) {
++      return reserved;
++    }
++
++    let updated = workOrder;
++    for (const reservation of reserved.value) {
++      const added = updated.addPart(this.idGenerator.nextId(), {
++        sku: reservation.sku,
++        locationId: reservation.locationId,
++        qty: reservation.qty,
++        reservationId: reservation.id,
++      });
++      if (!added.ok) {
++        await this.releaseAll(reserved.value);
++        return added;
++      }
++      updated = added.value;
++    }
++
++    await this.workOrders.save(updated);
++    return ok(toWorkOrderDto(updated));
++  }
++
++  /** Undoes the kit's reservations when the work order cannot take its parts after all. */
++  private async releaseAll(reservations: readonly ReservationDto[]): Promise<void> {
++    for (const reservation of reservations) {
++      await this.inventory.release(reservation.id);
++    }
++  }
++}
+diff --git a/src/modules/workorders/infrastructure/http/workorders.routes.ts b/src/modules/workorders/infrastructure/http/workorders.routes.ts
+index 6fb8a29..75698b0 100644
+--- a/src/modules/workorders/infrastructure/http/workorders.routes.ts
++++ b/src/modules/workorders/infrastructure/http/workorders.routes.ts
+@@ -2,6 +2,7 @@ import type { FastifyPluginAsync } from 'fastify';
+ 
+ import { sendResult } from '../../../../shared/infrastructure/http/error-handler.js';
+ import { parseBody, parseParams, parseQuery } from '../../../../shared/infrastructure/http/validation.js';
++import type { AddKit } from '../../application/use-cases/add-kit.js';
+ import type { AddNote } from '../../application/use-cases/add-note.js';
+ import type { AddPart } from '../../application/use-cases/add-part.js';
+ import type { CancelWorkOrder } from '../../application/use-cases/cancel-work-order.js';
+@@ -14,6 +15,7 @@ import type { RemovePart } from '../../application/use-cases/remove-part.js';
+ import type { ScheduleWorkOrder } from '../../application/use-cases/schedule-work-order.js';
+ import type { StartWork } from '../../application/use-cases/start-work.js';
+ import {
++  addKitBodySchema,
+   addNoteBodySchema,
+   addPartBodySchema,
+   createWorkOrderBodySchema,
+@@ -30,6 +32,7 @@ export interface WorkOrdersUseCases {
+   readonly startWork: StartWork;
+   readonly logLabor: LogLabor;
+   readonly addPart: AddPart;
++  readonly addKit: AddKit;
+   readonly removePart: RemovePart;
+   readonly completeWorkOrder: CompleteWorkOrder;
+   readonly cancelWorkOrder: CancelWorkOrder;
+@@ -88,6 +91,13 @@ export const workOrdersRoutes: FastifyPluginAsync<WorkOrdersRoutesOptions> = asy
+     return sendResult(reply, result, 201);
+   });
+ 
++  app.post('/work-orders/:id/kits', async (request, reply) => {
++    const { id } = parseParams(workOrderParamsSchema, request);
++    const body = parseBody(addKitBodySchema, request);
++    const result = await useCases.addKit.execute({ workOrderId: id, ...body });
++    return sendResult(reply, result, 201);
++  });
++
+   // The part usage is kept as `released`, so that the work order shows what was planned and dropped.
+   app.delete('/work-orders/:id/parts/:usageId', async (request, reply) => {
+     const { id, usageId } = parseParams(partUsageParamsSchema, request);
+diff --git a/src/modules/workorders/infrastructure/http/workorders.schemas.ts b/src/modules/workorders/infrastructure/http/workorders.schemas.ts
+index 2bbf85a..df25f5f 100644
+--- a/src/modules/workorders/infrastructure/http/workorders.schemas.ts
++++ b/src/modules/workorders/infrastructure/http/workorders.schemas.ts
+@@ -53,6 +53,11 @@ export const addPartBodySchema = z.object({
+   qty: z.number(),
+ });
+ 
++export const addKitBodySchema = z.object({
++  kitId: z.string(),
++  locationId: z.string(),
++});
++
+ export const addNoteBodySchema = z.object({
+   text: z.string(),
+ });
+diff --git a/src/modules/workorders/workorders.module.ts b/src/modules/workorders/workorders.module.ts
+index 4bc8282..73e21ce 100644
+--- a/src/modules/workorders/workorders.module.ts
++++ b/src/modules/workorders/workorders.module.ts
+@@ -5,6 +5,7 @@ import type { IdGenerator } from '../../shared/kernel/id-generator.js';
+ import type { CustomersApi } from '../customers/index.js';
+ import type { InventoryApi } from '../inventory/index.js';
+ import type { SchedulingApi } from '../scheduling/index.js';
++import { AddKit } from './application/use-cases/add-kit.js';
+ import { AddNote } from './application/use-cases/add-note.js';
+ import { AddPart } from './application/use-cases/add-part.js';
+ import { CancelWorkOrder } from './application/use-cases/cancel-work-order.js';
+@@ -48,6 +49,7 @@ export function createWorkOrdersModule(deps: WorkOrdersModuleDeps): WorkOrdersMo
+     startWork: new StartWork(workOrders, clock),
+     logLabor: new LogLabor(workOrders, idGenerator, clock),
+     addPart: new AddPart(workOrders, inventory, idGenerator),
++    addKit: new AddKit(workOrders, inventory, idGenerator),
+     removePart: new RemovePart(workOrders, inventory),
+     completeWorkOrder: new CompleteWorkOrder(workOrders, inventory, clock, eventBus),
+     cancelWorkOrder: new CancelWorkOrder(workOrders, inventory, scheduling, clock, eventBus),
+diff --git a/test/integration/kits.test.ts b/test/integration/kits.test.ts
+new file mode 100644
+index 0000000..b17cfd5
+--- /dev/null
++++ b/test/integration/kits.test.ts
+@@ -0,0 +1,344 @@
++import type { FastifyInstance, LightMyRequestResponse } from 'fastify';
++
++import type { KitDto, StockLocationDto } from '../../src/modules/inventory/index.js';
++import type { WorkOrderDto } from '../../src/modules/workorders/index.js';
++import type { FixedClock } from '../../src/shared/infrastructure/fixed-clock.js';
++import { findInvoiceOf } from '../support/http/billing.js';
++import { laborInput, scheduleInput, workOrderInput } from '../support/builders/workorders.js';
++import { createKit, createLocation, createPart, getStockLevel, receiveStock } from '../support/http/inventory.js';
++import {
++  addKit,
++  cancelWorkOrder,
++  completeWorkOrder,
++  createWorkOrder,
++  createWorkOrderPrerequisites,
++  getWorkOrder,
++  logLabor,
++  scheduleWorkOrder,
++  startWork,
++  type WorkOrderPrerequisites,
++} from '../support/http/workorders.js';
++import { buildTestApp } from '../support/test-app.js';
++
++interface ErrorResponse {
++  readonly error: { readonly code: string; readonly message: string; readonly details?: Record<string, unknown> };
++}
++
++const BOILER_SERVICE = {
++  name: 'Boiler service',
++  items: [
++    { sku: 'FLT-200', quantity: 2 },
++    { sku: 'GSK-20', quantity: 1 },
++  ],
++};
++
++describe('kits HTTP API', () => {
++  let app: FastifyInstance;
++  let clock: FixedClock;
++
++  beforeEach(() => {
++    ({ app, clock } = buildTestApp());
++  });
++
++  afterEach(async () => {
++    await app.close();
++  });
++
++  /**
++   * The work-order prerequisites (20 × `FLT-200` in the van), plus 5 × `GSK-20` in the van, part
++   * `CBL-15` that the van has never held, and a warehouse that holds nothing.
++   */
++  async function createKitPrerequisites(): Promise<WorkOrderPrerequisites & { warehouse: StockLocationDto }> {
++    const setup = await createWorkOrderPrerequisites(app);
++    await createPart(app, { sku: 'GSK-20', name: 'Gasket 20 mm' });
++    await createPart(app, { sku: 'CBL-15', name: 'Installation cable 1.5 mm²' });
++    await receiveStock(app, { sku: 'GSK-20', locationId: setup.van.id, qty: 5 });
++    const warehouse = await createLocation(app, { name: 'Central warehouse', kind: 'warehouse' });
++    return { ...setup, warehouse };
++  }
++
++  async function createOpenWorkOrder(setup: WorkOrderPrerequisites): Promise<WorkOrderDto> {
++    return createWorkOrder(app, workOrderInput({ customerId: setup.customer.id, siteId: setup.site.id }));
++  }
++
++  function postKit(body: unknown): Promise<LightMyRequestResponse> {
++    return app.inject({ method: 'POST', url: '/kits', payload: body as Record<string, unknown> });
++  }
++
++  function postWorkOrderKit(workOrderId: string, body: unknown): Promise<LightMyRequestResponse> {
++    return app.inject({
++      method: 'POST',
++      url: `/work-orders/${workOrderId}/kits`,
++      payload: body as Record<string, unknown>,
++    });
++  }
++
++  describe('POST /kits, GET /kits, GET /kits/:id', () => {
++    it('creates, lists and fetches kits', async () => {
++      await createKitPrerequisites();
++
++      const response = await postKit({
++        ...BOILER_SERVICE,
++        items: [{ sku: 'flt-200', quantity: 2 }, BOILER_SERVICE.items[1]],
++      });
++      expect(response.statusCode).toBe(201);
++      const kit = response.json<KitDto>();
++      expect(kit).toEqual({
++        id: expect.any(String),
++        name: 'Boiler service',
++        items: [
++          { sku: 'FLT-200', quantity: 2 },
++          { sku: 'GSK-20', quantity: 1 },
++        ],
++        active: true,
++      });
++      const other = await createKit(app, { name: 'Cabling', items: [{ sku: 'CBL-15', quantity: 10 }] });
++
++      const list = await app.inject({ method: 'GET', url: '/kits' });
++      expect(list.statusCode).toBe(200);
++      expect(list.json()).toEqual([kit, other]);
++
++      const fetched = await app.inject({ method: 'GET', url: `/kits/${kit.id}` });
++      expect(fetched.statusCode).toBe(200);
++      expect(fetched.json()).toEqual(kit);
++    });
++
++    it('lists no kits before any is created and answers 404 for an unknown kit', async () => {
++      expect((await app.inject({ method: 'GET', url: '/kits' })).json()).toEqual([]);
++
++      const response = await app.inject({ method: 'GET', url: '/kits/missing' });
++      expect(response.statusCode).toBe(404);
++      expect(response.json<ErrorResponse>().error.code).toBe('NOT_FOUND');
++    });
++
++    it.each([
++      ['a missing name', { items: BOILER_SERVICE.items }],
++      ['an empty name', { ...BOILER_SERVICE, name: '' }],
++      ['a name over 100 characters', { ...BOILER_SERVICE, name: 'x'.repeat(101) }],
++      ['missing items', { name: 'Boiler service' }],
++      ['no items', { name: 'Boiler service', items: [] }],
++      ['a zero quantity', { name: 'Boiler service', items: [{ sku: 'FLT-200', quantity: 0 }] }],
++      ['a negative quantity', { name: 'Boiler service', items: [{ sku: 'FLT-200', quantity: -1 }] }],
++      ['a fractional quantity', { name: 'Boiler service', items: [{ sku: 'FLT-200', quantity: 1.5 }] }],
++      ['a quantity that is not a number', { name: 'Boiler service', items: [{ sku: 'FLT-200', quantity: '2' }] }],
++      [
++        'a duplicate SKU',
++        {
++          name: 'Boiler service',
++          items: [
++            { sku: 'FLT-200', quantity: 1 },
++            { sku: 'flt-200', quantity: 1 },
++          ],
++        },
++      ],
++    ])('answers 400 for %s', async (_case, body) => {
++      await createKitPrerequisites();
++
++      const response = await postKit(body);
++
++      expect(response.statusCode).toBe(400);
++      expect(response.json<ErrorResponse>().error.code).toBe('VALIDATION');
++      expect((await app.inject({ method: 'GET', url: '/kits' })).json()).toEqual([]);
++    });
++
++    it('answers 404 for an unknown or deactivated part', async () => {
++      await createKitPrerequisites();
++      expect((await app.inject({ method: 'DELETE', url: '/parts/CBL-15' })).statusCode).toBe(204);
++
++      const unknown = await postKit({ name: 'Kit', items: [{ sku: 'NOPE-1', quantity: 1 }] });
++      const deactivated = await postKit({ name: 'Kit', items: [{ sku: 'CBL-15', quantity: 1 }] });
++
++      expect(unknown.statusCode).toBe(404);
++      expect(unknown.json<ErrorResponse>().error).toMatchObject({ code: 'NOT_FOUND', details: { skus: ['NOPE-1'] } });
++      expect(deactivated.statusCode).toBe(404);
++      expect(deactivated.json<ErrorResponse>().error.code).toBe('NOT_FOUND');
++      expect((await app.inject({ method: 'GET', url: '/kits' })).json()).toEqual([]);
++    });
++  });
++
++  describe('POST /work-orders/:id/kits', () => {
++    it('reserves every part of the kit and adds one part usage per item, in the kit order', async () => {
++      const setup = await createKitPrerequisites();
++      const kit = await createKit(app, BOILER_SERVICE);
++      const workOrder = await createOpenWorkOrder(setup);
++
++      const response = await postWorkOrderKit(workOrder.id, { kitId: kit.id, locationId: setup.van.id });
++
++      expect(response.statusCode).toBe(201);
++      const updated = response.json<WorkOrderDto>();
++      expect(updated).toEqual(await getWorkOrder(app, workOrder.id));
++      expect(updated.partUsages).toEqual([
++        {
++          id: expect.any(String),
++          sku: 'FLT-200',
++          locationId: setup.van.id,
++          qty: 2,
++          reservationId: expect.any(String),
++          status: 'reserved',
++        },
++        {
++          id: expect.any(String),
++          sku: 'GSK-20',
++          locationId: setup.van.id,
++          qty: 1,
++          reservationId: expect.any(String),
++          status: 'reserved',
++        },
++      ]);
++      expect(await getStockLevel(app, 'FLT-200', setup.van.id)).toMatchObject({
++        onHand: 20,
++        reserved: 2,
++        available: 18,
++      });
++      expect(await getStockLevel(app, 'GSK-20', setup.van.id)).toMatchObject({ onHand: 5, reserved: 1, available: 4 });
++    });
++
++    it('accepts scheduled and in-progress work orders and adds a second set for the same kit', async () => {
++      const setup = await createKitPrerequisites();
++      const kit = await createKit(app, BOILER_SERVICE);
++      const { id } = await createOpenWorkOrder(setup);
++      await scheduleWorkOrder(app, id, scheduleInput({ technicianId: setup.technician.id }));
++
++      await addKit(app, id, { kitId: kit.id, locationId: setup.van.id });
++      clock.set('2026-03-03T10:05:00Z');
++      await startWork(app, id);
++      const updated = await addKit(app, id, { kitId: kit.id, locationId: setup.van.id });
++
++      expect(updated.partUsages.map((usage) => usage.sku)).toEqual(['FLT-200', 'GSK-20', 'FLT-200', 'GSK-20']);
++      expect(new Set(updated.partUsages.map((usage) => usage.reservationId)).size).toBe(4);
++      expect(await getStockLevel(app, 'GSK-20', setup.van.id)).toMatchObject({ reserved: 2, available: 3 });
++    });
++
++    it('reserves nothing and lists every shortage when stock is insufficient', async () => {
++      const setup = await createKitPrerequisites();
++      const kit = await createKit(app, {
++        name: 'Big job',
++        items: [
++          { sku: 'GSK-20', quantity: 6 },
++          { sku: 'FLT-200', quantity: 20 },
++          { sku: 'CBL-15', quantity: 3 },
++        ],
++      });
++      const workOrder = await createOpenWorkOrder(setup);
++
++      const response = await postWorkOrderKit(workOrder.id, { kitId: kit.id, locationId: setup.van.id });
++
++      expect(response.statusCode).toBe(409);
++      expect(response.json<ErrorResponse>().error).toMatchObject({
++        code: 'CONFLICT',
++        details: {
++          shortages: [
++            { sku: 'GSK-20', requested: 6, available: 5 },
++            { sku: 'CBL-15', requested: 3, available: 0 },
++          ],
++        },
++      });
++      expect((await getWorkOrder(app, workOrder.id)).partUsages).toEqual([]);
++      expect(await getStockLevel(app, 'FLT-200', setup.van.id)).toMatchObject({ onHand: 20, reserved: 0 });
++      expect(await getStockLevel(app, 'GSK-20', setup.van.id)).toMatchObject({ onHand: 5, reserved: 0 });
++      expect(await getStockLevel(app, 'CBL-15', setup.van.id)).toMatchObject({ onHand: 0, reserved: 0 });
++    });
++
++    it('treats a location that never held the parts as having none available', async () => {
++      const setup = await createKitPrerequisites();
++      const kit = await createKit(app, BOILER_SERVICE);
++      const workOrder = await createOpenWorkOrder(setup);
++
++      const response = await postWorkOrderKit(workOrder.id, { kitId: kit.id, locationId: setup.warehouse.id });
++
++      expect(response.statusCode).toBe(409);
++      expect(response.json<ErrorResponse>().error.details?.shortages).toEqual([
++        { sku: 'FLT-200', requested: 2, available: 0 },
++        { sku: 'GSK-20', requested: 1, available: 0 },
++      ]);
++    });
++
++    it('answers 422 for a part deactivated since the kit was created, reserving nothing', async () => {
++      const setup = await createKitPrerequisites();
++      const kit = await createKit(app, BOILER_SERVICE);
++      const workOrder = await createOpenWorkOrder(setup);
++      expect((await app.inject({ method: 'DELETE', url: '/parts/GSK-20' })).statusCode).toBe(204);
++
++      const response = await postWorkOrderKit(workOrder.id, { kitId: kit.id, locationId: setup.van.id });
++
++      expect(response.statusCode).toBe(422);
++      expect(response.json<ErrorResponse>().error.code).toBe('INVALID_STATE');
++      expect((await getWorkOrder(app, workOrder.id)).partUsages).toEqual([]);
++      expect(await getStockLevel(app, 'FLT-200', setup.van.id)).toMatchObject({ reserved: 0 });
++    });
++
++    it('answers 422 for completed and cancelled work orders', async () => {
++      const setup = await createKitPrerequisites();
++      const kit = await createKit(app, BOILER_SERVICE);
++      const cancelled = await createOpenWorkOrder(setup);
++      await cancelWorkOrder(app, cancelled.id);
++      const completed = await createOpenWorkOrder(setup);
++      await scheduleWorkOrder(app, completed.id, scheduleInput({ technicianId: setup.technician.id }));
++      await startWork(app, completed.id);
++      await logLabor(app, completed.id, laborInput({ technicianId: setup.technician.id }));
++      await completeWorkOrder(app, completed.id);
++
++      for (const { id } of [cancelled, completed]) {
++        const response = await postWorkOrderKit(id, { kitId: kit.id, locationId: setup.van.id });
++        expect(response.statusCode).toBe(422);
++        expect(response.json<ErrorResponse>().error.code).toBe('INVALID_STATE');
++      }
++      expect(await getStockLevel(app, 'FLT-200', setup.van.id)).toMatchObject({ reserved: 0 });
++    });
++
++    it('answers 404 for an unknown work order, kit or location', async () => {
++      const setup = await createKitPrerequisites();
++      const kit = await createKit(app, BOILER_SERVICE);
++      const workOrder = await createOpenWorkOrder(setup);
++
++      const responses = [
++        await postWorkOrderKit('missing', { kitId: kit.id, locationId: setup.van.id }),
++        await postWorkOrderKit(workOrder.id, { kitId: 'missing', locationId: setup.van.id }),
++        await postWorkOrderKit(workOrder.id, { kitId: kit.id, locationId: 'missing' }),
++      ];
++
++      for (const response of responses) {
++        expect(response.statusCode).toBe(404);
++        expect(response.json<ErrorResponse>().error.code).toBe('NOT_FOUND');
++      }
++      expect((await getWorkOrder(app, workOrder.id)).partUsages).toEqual([]);
++    });
++
++    it('answers 400 for a malformed body', async () => {
++      const setup = await createKitPrerequisites();
++      const workOrder = await createOpenWorkOrder(setup);
++
++      const response = await postWorkOrderKit(workOrder.id, { locationId: setup.van.id });
++
++      expect(response.statusCode).toBe(400);
++      expect(response.json<ErrorResponse>().error.code).toBe('VALIDATION');
++    });
++
++    it('adds part usages that are removed, consumed and invoiced like any other', async () => {
++      const setup = await createKitPrerequisites();
++      const kit = await createKit(app, BOILER_SERVICE);
++      const { id } = await createOpenWorkOrder(setup);
++      await scheduleWorkOrder(app, id, scheduleInput({ technicianId: setup.technician.id }));
++      await startWork(app, id);
++      await logLabor(app, id, laborInput({ technicianId: setup.technician.id }));
++      const withKit = await addKit(app, id, { kitId: kit.id, locationId: setup.van.id });
++
++      const gasket = withKit.partUsages[1];
++      const removed = await app.inject({ method: 'DELETE', url: `/work-orders/${id}/parts/${gasket.id}` });
++      expect(removed.statusCode).toBe(204);
++      expect(await getStockLevel(app, 'GSK-20', setup.van.id)).toMatchObject({ onHand: 5, reserved: 0 });
++
++      const completed = await completeWorkOrder(app, id);
++
++      expect(completed.partUsages.map(({ sku, status }) => ({ sku, status }))).toEqual([
++        { sku: 'FLT-200', status: 'consumed' },
++        { sku: 'GSK-20', status: 'released' },
++      ]);
++      expect(await getStockLevel(app, 'FLT-200', setup.van.id)).toMatchObject({ onHand: 18, reserved: 0 });
++      const invoice = await findInvoiceOf(app, completed);
++      expect(invoice.lines.filter((line) => line.kind === 'part')).toEqual([
++        expect.objectContaining({ description: 'Air filter 200 mm (FLT-200)', quantity: 2 }),
++      ]);
++    });
++  });
++});
+diff --git a/test/support/builders/billing.ts b/test/support/builders/billing.ts
+index c045b7d..da020b5 100644
+--- a/test/support/builders/billing.ts
++++ b/test/support/builders/billing.ts
+@@ -11,8 +11,10 @@ import { ConsumeReservation } from '../../../src/modules/inventory/application/u
+ import { GetPart } from '../../../src/modules/inventory/application/use-cases/get-part.js';
+ import { GetPartPrices } from '../../../src/modules/inventory/application/use-cases/get-part-prices.js';
+ import { ReleaseReservation } from '../../../src/modules/inventory/application/use-cases/release-reservation.js';
++import { ReserveKit } from '../../../src/modules/inventory/application/use-cases/reserve-kit.js';
+ import { ReserveStock } from '../../../src/modules/inventory/application/use-cases/reserve-stock.js';
+ import type { InventoryApi } from '../../../src/modules/inventory/index.js';
++import { InMemoryKitRepository } from '../../../src/modules/inventory/infrastructure/persistence/in-memory-kit.repository.js';
+ import { InMemoryPartRepository } from '../../../src/modules/inventory/infrastructure/persistence/in-memory-part.repository.js';
+ import { InMemoryReservationRepository } from '../../../src/modules/inventory/infrastructure/persistence/in-memory-reservation.repository.js';
+ import { InMemoryStockLevelRepository } from '../../../src/modules/inventory/infrastructure/persistence/in-memory-stock-level.repository.js';
+@@ -139,12 +141,14 @@ export async function billingCollaborators(context: TestContext): Promise<Billin
+   const locations = new InMemoryStockLocationRepository();
+   const stockLevels = new InMemoryStockLevelRepository();
+   const reservations = new InMemoryReservationRepository();
++  const kits = new InMemoryKitRepository();
+   const inventory = new InventoryFacade(
+     new GetPart(parts),
+     new GetPartPrices(parts),
+     new ReserveStock(parts, locations, stockLevels, reservations, idGenerator, clock, eventBus),
+     new ConsumeReservation(parts, locations, stockLevels, reservations, clock, eventBus),
+     new ReleaseReservation(stockLevels, reservations),
++    new ReserveKit(kits, parts, locations, stockLevels, reservations, idGenerator, clock, eventBus),
+   );
+ 
+   const workOrderStore = new InMemoryWorkOrderRepository();
+diff --git a/test/support/builders/inventory.ts b/test/support/builders/inventory.ts
+index 98270e0..9f1d1c9 100644
+--- a/test/support/builders/inventory.ts
++++ b/test/support/builders/inventory.ts
+@@ -1,6 +1,7 @@
+ import type { AddPartInput } from '../../../src/modules/inventory/application/use-cases/add-part.js';
+ import type { CreateLocationInput } from '../../../src/modules/inventory/application/use-cases/create-location.js';
+ import type { ReserveStockInput } from '../../../src/modules/inventory/application/use-cases/reserve-stock.js';
++import { Kit, type NewKit } from '../../../src/modules/inventory/domain/kit.js';
+ import { Part } from '../../../src/modules/inventory/domain/part.js';
+ import { Reservation } from '../../../src/modules/inventory/domain/reservation.js';
+ import { StockLevel } from '../../../src/modules/inventory/domain/stock-level.js';
+@@ -48,6 +49,22 @@ export function reservationInput(overrides: Partial<ReserveStockInput> = {}): Re
+   };
+ }
+ 
++/** A kit of two `FLT-200` and three `CBL-15`. */
++export function kitInput(overrides: Partial<NewKit> = {}): NewKit {
++  return {
++    name: 'Annual electrical check',
++    items: [
++      { sku: 'FLT-200', quantity: 2 },
++      { sku: 'CBL-15', quantity: 3 },
++    ],
++    ...overrides,
++  };
++}
++
++export function aKit(id: EntityId, overrides: Partial<NewKit> = {}): Kit {
++  return expectOk(Kit.create(id, kitInput(overrides)));
++}
++
+ export function aPart(overrides: Partial<AddPartInput> = {}): Part {
+   return expectOk(Part.add(partInput(overrides)));
+ }
+diff --git a/test/support/builders/workorders.ts b/test/support/builders/workorders.ts
+index 239dcf0..5dfd63c 100644
+--- a/test/support/builders/workorders.ts
++++ b/test/support/builders/workorders.ts
+@@ -9,8 +9,10 @@ import { ConsumeReservation } from '../../../src/modules/inventory/application/u
+ import { GetPart } from '../../../src/modules/inventory/application/use-cases/get-part.js';
+ import { GetPartPrices } from '../../../src/modules/inventory/application/use-cases/get-part-prices.js';
+ import { ReleaseReservation } from '../../../src/modules/inventory/application/use-cases/release-reservation.js';
++import { ReserveKit } from '../../../src/modules/inventory/application/use-cases/reserve-kit.js';
+ import { ReserveStock } from '../../../src/modules/inventory/application/use-cases/reserve-stock.js';
+ import type { InventoryApi } from '../../../src/modules/inventory/index.js';
++import { InMemoryKitRepository } from '../../../src/modules/inventory/infrastructure/persistence/in-memory-kit.repository.js';
+ import { InMemoryPartRepository } from '../../../src/modules/inventory/infrastructure/persistence/in-memory-part.repository.js';
+ import { InMemoryReservationRepository } from '../../../src/modules/inventory/infrastructure/persistence/in-memory-reservation.repository.js';
+ import { InMemoryStockLevelRepository } from '../../../src/modules/inventory/infrastructure/persistence/in-memory-stock-level.repository.js';
+@@ -33,7 +35,7 @@ import { expectOk } from '../result.js';
+ import type { TestContext } from '../test-context.js';
+ import { TEST_NOW } from '../time.js';
+ import { aCustomer, aSite } from './customers.js';
+-import { aLocation, aPart, aStockLevel } from './inventory.js';
++import { aKit, aLocation, aPart, aStockLevel } from './inventory.js';
+ import { aTechnician } from './scheduling.js';
+ 
+ /** The request body of `POST /work-orders/:id/schedule`. */
+@@ -124,6 +126,8 @@ export interface WorkOrderCollaborators {
+   readonly scheduling: SchedulingApi;
+   readonly stockLevels: InMemoryStockLevelRepository;
+   readonly reservations: InMemoryReservationRepository;
++  readonly parts: InMemoryPartRepository;
++  readonly kits: InMemoryKitRepository;
+   readonly appointments: InMemoryAppointmentRepository;
+ }
+ 
+@@ -131,7 +135,8 @@ export interface WorkOrderCollaborators {
+  * The real facades of the customers, inventory and scheduling modules over in-memory stores that hold
+  * - customer `c-1` with site `s-1` and customer `c-2` with site `s-2`,
+  * - technicians `t-1` (electrical, general) and `t-2` (plumbing), on shift Monday to Friday 08:00–16:00 UTC,
+- * - parts `FLT-200` and `CBL-15`, 20 units of each in van `van-1`.
++ * - parts `FLT-200` and `CBL-15`, 20 units of each in van `van-1`,
++ * - kit `kit-1` of two `FLT-200` and three `CBL-15`.
+  */
+ export async function workOrderCollaborators(context: TestContext): Promise<WorkOrderCollaborators> {
+   const { clock, idGenerator, eventBus } = context;
+@@ -153,12 +158,15 @@ export async function workOrderCollaborators(context: TestContext): Promise<Work
+   await locations.save(aLocation('van-1', { name: 'Van 1', kind: 'van' }));
+   await stockLevels.save(aStockLevel('FLT-200', 'van-1', { onHand: 20 }));
+   await stockLevels.save(aStockLevel('CBL-15', 'van-1', { onHand: 20 }));
++  const kits = new InMemoryKitRepository();
++  await kits.save(aKit('kit-1'));
+   const inventory = new InventoryFacade(
+     new GetPart(parts),
+     new GetPartPrices(parts),
+     new ReserveStock(parts, locations, stockLevels, reservations, idGenerator, clock, eventBus),
+     new ConsumeReservation(parts, locations, stockLevels, reservations, clock, eventBus),
+     new ReleaseReservation(stockLevels, reservations),
++    new ReserveKit(kits, parts, locations, stockLevels, reservations, idGenerator, clock, eventBus),
+   );
+ 
+   const technicians = new InMemoryTechnicianRepository();
+@@ -172,7 +180,7 @@ export async function workOrderCollaborators(context: TestContext): Promise<Work
+     new FindAvailableTechnicians(technicians, appointments),
+   );
+ 
+-  return { customers, inventory, scheduling, stockLevels, reservations, appointments };
++  return { customers, inventory, scheduling, stockLevels, reservations, parts, kits, appointments };
+ }
+ 
+ /** Reserves stock through `inventory` for the work order and adds it as a part usage with the given id. */
+diff --git a/test/support/http/inventory.ts b/test/support/http/inventory.ts
+index 8cdd2eb..fd51817 100644
+--- a/test/support/http/inventory.ts
++++ b/test/support/http/inventory.ts
+@@ -1,16 +1,18 @@
+ import type { FastifyInstance } from 'fastify';
+ 
+ import type { AddPartInput } from '../../../src/modules/inventory/application/use-cases/add-part.js';
++import type { CreateKitInput } from '../../../src/modules/inventory/application/use-cases/create-kit.js';
+ import type { CreateLocationInput } from '../../../src/modules/inventory/application/use-cases/create-location.js';
+ import type { ReceiveStockInput } from '../../../src/modules/inventory/application/use-cases/receive-stock.js';
+ import type {
++  KitDto,
+   PartDto,
+   ReservationDto,
+   ReservationRequestDto,
+   StockLevelDto,
+   StockLocationDto,
+ } from '../../../src/modules/inventory/index.js';
+-import { locationInput, partInput } from '../builders/inventory.js';
++import { kitInput, locationInput, partInput } from '../builders/inventory.js';
+ 
+ /** Adds a part through the HTTP API and returns it. */
+ export async function createPart(app: FastifyInstance, overrides: Partial<AddPartInput> = {}): Promise<PartDto> {
+@@ -49,3 +51,10 @@ export async function getStockLevel(app: FastifyInstance, sku: string, locationI
+   expect(response.statusCode).toBe(200);
+   return response.json<StockLevelDto>();
+ }
++
++/** Defines a kit through the HTTP API and returns it. */
++export async function createKit(app: FastifyInstance, overrides: Partial<CreateKitInput> = {}): Promise<KitDto> {
++  const response = await app.inject({ method: 'POST', url: '/kits', payload: kitInput(overrides) });
++  expect(response.statusCode).toBe(201);
++  return response.json<KitDto>();
++}
+diff --git a/test/support/http/workorders.ts b/test/support/http/workorders.ts
+index d605a77..88bba5d 100644
+--- a/test/support/http/workorders.ts
++++ b/test/support/http/workorders.ts
+@@ -92,3 +92,14 @@ export async function cancelWorkOrder(app: FastifyInstance, workOrderId: string)
+   expect(response.statusCode).toBe(200);
+   return response.json<WorkOrderDto>();
+ }
++
++/** Adds the parts of a kit to a work order through the HTTP API and returns the work order. */
++export async function addKit(
++  app: FastifyInstance,
++  workOrderId: string,
++  body: { readonly kitId: string; readonly locationId: string },
++): Promise<WorkOrderDto> {
++  const response = await app.inject({ method: 'POST', url: `/work-orders/${workOrderId}/kits`, payload: body });
++  expect(response.statusCode).toBe(201);
++  return response.json<WorkOrderDto>();
++}
+diff --git a/test/unit/inventory/domain/kit.test.ts b/test/unit/inventory/domain/kit.test.ts
+new file mode 100644
+index 0000000..11e9fa3
+--- /dev/null
++++ b/test/unit/inventory/domain/kit.test.ts
+@@ -0,0 +1,70 @@
++import { Kit } from '../../../../src/modules/inventory/domain/kit.js';
++import { kitInput } from '../../../support/builders/inventory.js';
++import { expectErr, expectOk } from '../../../support/result.js';
++
++describe('Kit', () => {
++  it('is created active with trimmed name, upper-case SKUs and items in the given order', () => {
++    const kit = expectOk(
++      Kit.create(
++        'kit-1',
++        kitInput({
++          name: '  Boiler service ',
++          items: [
++            { sku: ' gsk-20', quantity: 1 },
++            { sku: 'FLT-100', quantity: 2 },
++          ],
++        }),
++      ),
++    );
++
++    expect(kit).toMatchObject({ id: 'kit-1', name: 'Boiler service', active: true });
++    expect(kit.items).toEqual([
++      { sku: 'GSK-20', quantity: 1 },
++      { sku: 'FLT-100', quantity: 2 },
++    ]);
++  });
++
++  it('requires a name of 1 to 100 characters', () => {
++    expect(expectErr(Kit.create('kit-1', kitInput({ name: '  ' })))).toMatchObject({
++      code: 'VALIDATION',
++      details: { field: 'name' },
++    });
++    expect(expectErr(Kit.create('kit-1', kitInput({ name: 'x'.repeat(101) }))).code).toBe('VALIDATION');
++    expect(expectOk(Kit.create('kit-1', kitInput({ name: 'x'.repeat(100) }))).name).toHaveLength(100);
++  });
++
++  it('requires at least one item', () => {
++    expect(expectErr(Kit.create('kit-1', kitInput({ items: [] })))).toMatchObject({
++      code: 'VALIDATION',
++      details: { field: 'items' },
++    });
++  });
++
++  it.each([0, -1, 1.5, Number.NaN])('rejects the quantity %s', (quantity) => {
++    const error = expectErr(Kit.create('kit-1', kitInput({ items: [{ sku: 'FLT-200', quantity }] })));
++
++    expect(error).toMatchObject({ code: 'VALIDATION', details: { field: 'items.0.quantity' } });
++  });
++
++  it('rejects a SKU that appears twice, ignoring case', () => {
++    const error = expectErr(
++      Kit.create(
++        'kit-1',
++        kitInput({
++          items: [
++            { sku: 'FLT-200', quantity: 1 },
++            { sku: 'flt-200', quantity: 2 },
++          ],
++        }),
++      ),
++    );
++
++    expect(error).toMatchObject({ code: 'VALIDATION', details: { field: 'items.1.sku', sku: 'FLT-200' } });
++  });
++
++  it('rejects a blank SKU', () => {
++    const error = expectErr(Kit.create('kit-1', kitInput({ items: [{ sku: ' ', quantity: 1 }] })));
++
++    expect(error).toMatchObject({ code: 'VALIDATION', details: { field: 'items.0.sku' } });
++  });
++});
+diff --git a/test/unit/inventory/use-cases/inventory-api.test.ts b/test/unit/inventory/use-cases/inventory-api.test.ts
+index 0b79a82..d0ae808 100644
+--- a/test/unit/inventory/use-cases/inventory-api.test.ts
++++ b/test/unit/inventory/use-cases/inventory-api.test.ts
+@@ -3,12 +3,14 @@ import { ConsumeReservation } from '../../../../src/modules/inventory/applicatio
+ import { GetPart } from '../../../../src/modules/inventory/application/use-cases/get-part.js';
+ import { GetPartPrices } from '../../../../src/modules/inventory/application/use-cases/get-part-prices.js';
+ import { ReleaseReservation } from '../../../../src/modules/inventory/application/use-cases/release-reservation.js';
++import { ReserveKit } from '../../../../src/modules/inventory/application/use-cases/reserve-kit.js';
+ import { ReserveStock } from '../../../../src/modules/inventory/application/use-cases/reserve-stock.js';
++import { InMemoryKitRepository } from '../../../../src/modules/inventory/infrastructure/persistence/in-memory-kit.repository.js';
+ import { InMemoryPartRepository } from '../../../../src/modules/inventory/infrastructure/persistence/in-memory-part.repository.js';
+ import { InMemoryReservationRepository } from '../../../../src/modules/inventory/infrastructure/persistence/in-memory-reservation.repository.js';
+ import { InMemoryStockLevelRepository } from '../../../../src/modules/inventory/infrastructure/persistence/in-memory-stock-level.repository.js';
+ import { InMemoryStockLocationRepository } from '../../../../src/modules/inventory/infrastructure/persistence/in-memory-stock-location.repository.js';
+-import { aLocation, aPart, aStockLevel, eur } from '../../../support/builders/inventory.js';
++import { aKit, aLocation, aPart, aStockLevel, eur } from '../../../support/builders/inventory.js';
+ import { expectErr, expectOk } from '../../../support/result.js';
+ import { createTestContext } from '../../../support/test-context.js';
+ 
+@@ -18,7 +20,9 @@ async function setup() {
+   const locations = new InMemoryStockLocationRepository();
+   const stockLevels = new InMemoryStockLevelRepository();
+   const reservations = new InMemoryReservationRepository();
++  const kits = new InMemoryKitRepository();
+   await parts.save(aPart({ sku: 'FLT-200', unitPrice: eur(1490) }));
++  await kits.save(aKit('kit-1', { items: [{ sku: 'FLT-200', quantity: 4 }] }));
+   await locations.save(aLocation('van-1', { name: 'Van 1', kind: 'van' }));
+   await stockLevels.save(aStockLevel('FLT-200', 'van-1', { onHand: 12 }));
+   const api = new InventoryFacade(
+@@ -27,6 +31,7 @@ async function setup() {
+     new ReserveStock(parts, locations, stockLevels, reservations, idGenerator, clock, eventBus),
+     new ConsumeReservation(parts, locations, stockLevels, reservations, clock, eventBus),
+     new ReleaseReservation(stockLevels, reservations),
++    new ReserveKit(kits, parts, locations, stockLevels, reservations, idGenerator, clock, eventBus),
+   );
+   return { api, stockLevels };
+ }
+@@ -54,6 +59,17 @@ describe('InventoryFacade', () => {
+     expect(await stockLevels.find('FLT-200', 'van-1')).toMatchObject({ onHand: 10, reserved: 0 });
+   });
+ 
++  it('reserves every part of a kit', async () => {
++    const { api, stockLevels } = await setup();
++
++    const reservations = expectOk(await api.reserveKit({ kitId: 'kit-1', locationId: 'van-1', reference: 'wo-1' }));
++
++    expect(reservations).toEqual([
++      expect.objectContaining({ sku: 'FLT-200', locationId: 'van-1', qty: 4, reference: 'wo-1', status: 'active' }),
++    ]);
++    expect(await stockLevels.find('FLT-200', 'van-1')).toMatchObject({ onHand: 12, reserved: 4 });
++  });
++
+   it('releases a reservation exactly once', async () => {
+     const { api, stockLevels } = await setup();
+     const reservation = expectOk(
+diff --git a/test/unit/inventory/use-cases/kits.test.ts b/test/unit/inventory/use-cases/kits.test.ts
+new file mode 100644
+index 0000000..5988cf0
+--- /dev/null
++++ b/test/unit/inventory/use-cases/kits.test.ts
+@@ -0,0 +1,85 @@
++import { CreateKit } from '../../../../src/modules/inventory/application/use-cases/create-kit.js';
++import { GetKit } from '../../../../src/modules/inventory/application/use-cases/get-kit.js';
++import { ListKits } from '../../../../src/modules/inventory/application/use-cases/list-kits.js';
++import { InMemoryKitRepository } from '../../../../src/modules/inventory/infrastructure/persistence/in-memory-kit.repository.js';
++import { InMemoryPartRepository } from '../../../../src/modules/inventory/infrastructure/persistence/in-memory-part.repository.js';
++import { aPart, kitInput } from '../../../support/builders/inventory.js';
++import { expectErr, expectOk } from '../../../support/result.js';
++import { createTestContext } from '../../../support/test-context.js';
++
++async function setup() {
++  const { idGenerator } = createTestContext();
++  const parts = new InMemoryPartRepository();
++  const kits = new InMemoryKitRepository();
++  await parts.save(aPart({ sku: 'FLT-200' }));
++  await parts.save(aPart({ sku: 'CBL-15', name: 'Installation cable 1.5 mm²' }));
++  await parts.save(aPart({ sku: 'VLV-15', name: 'Ball valve 15 mm' }).deactivate());
++  return {
++    kits,
++    createKit: new CreateKit(kits, parts, idGenerator),
++    getKit: new GetKit(kits),
++    listKits: new ListKits(kits),
++  };
++}
++
++describe('CreateKit', () => {
++  it('saves the kit and returns it', async () => {
++    const { createKit, kits } = await setup();
++
++    const kit = expectOk(await createKit.execute(kitInput({ items: [{ sku: 'cbl-15', quantity: 3 }] })));
++
++    expect(kit).toEqual({
++      id: '00000000-0000-4000-8000-000000000001',
++      name: 'Annual electrical check',
++      items: [{ sku: 'CBL-15', quantity: 3 }],
++      active: true,
++    });
++    expect(await kits.findById(kit.id)).toBeDefined();
++  });
++
++  it('fails with NOT_FOUND, listing every unknown or deactivated part, and saves nothing', async () => {
++    const { createKit, kits } = await setup();
++
++    const error = expectErr(
++      await createKit.execute(
++        kitInput({
++          items: [
++            { sku: 'VLV-15', quantity: 1 },
++            { sku: 'FLT-200', quantity: 1 },
++            { sku: 'NOPE-1', quantity: 1 },
++          ],
++        }),
++      ),
++    );
++
++    expect(error).toMatchObject({ code: 'NOT_FOUND', details: { skus: ['VLV-15', 'NOPE-1'] } });
++    expect(await kits.findAll()).toEqual([]);
++  });
++
++  it('passes on validation errors of the kit', async () => {
++    const { createKit } = await setup();
++
++    expect(expectErr(await createKit.execute(kitInput({ items: [] }))).code).toBe('VALIDATION');
++  });
++});
++
++describe('kit queries', () => {
++  it('lists kits in creation order and fetches one by id', async () => {
++    const { createKit, getKit, listKits } = await setup();
++    const first = expectOk(await createKit.execute(kitInput({ name: 'First' })));
++    const second = expectOk(await createKit.execute(kitInput({ name: 'Second' })));
++
++    expect(expectOk(await listKits.execute()).map((kit) => kit.name)).toEqual(['First', 'Second']);
++    expect(expectOk(await getKit.execute({ kitId: second.id }))).toEqual(second);
++    expect(expectOk(await getKit.execute({ kitId: first.id })).name).toBe('First');
++  });
++
++  it('fails with NOT_FOUND for an unknown kit', async () => {
++    const { getKit } = await setup();
++
++    expect(expectErr(await getKit.execute({ kitId: 'missing' }))).toMatchObject({
++      code: 'NOT_FOUND',
++      details: { kitId: 'missing' },
++    });
++  });
++});
+diff --git a/test/unit/inventory/use-cases/reserve-kit.test.ts b/test/unit/inventory/use-cases/reserve-kit.test.ts
+new file mode 100644
+index 0000000..aff5168
+--- /dev/null
++++ b/test/unit/inventory/use-cases/reserve-kit.test.ts
+@@ -0,0 +1,132 @@
++import { ReserveKit } from '../../../../src/modules/inventory/application/use-cases/reserve-kit.js';
++import type { StockLowEvent } from '../../../../src/modules/inventory/index.js';
++import { InMemoryKitRepository } from '../../../../src/modules/inventory/infrastructure/persistence/in-memory-kit.repository.js';
++import { InMemoryPartRepository } from '../../../../src/modules/inventory/infrastructure/persistence/in-memory-part.repository.js';
++import { InMemoryReservationRepository } from '../../../../src/modules/inventory/infrastructure/persistence/in-memory-reservation.repository.js';
++import { InMemoryStockLevelRepository } from '../../../../src/modules/inventory/infrastructure/persistence/in-memory-stock-level.repository.js';
++import { InMemoryStockLocationRepository } from '../../../../src/modules/inventory/infrastructure/persistence/in-memory-stock-location.repository.js';
++import { aKit, aLocation, aPart, aStockLevel } from '../../../support/builders/inventory.js';
++import { expectErr, expectOk } from '../../../support/result.js';
++import { createTestContext } from '../../../support/test-context.js';
++
++async function setup() {
++  const context = createTestContext();
++  const kits = new InMemoryKitRepository();
++  const parts = new InMemoryPartRepository();
++  const locations = new InMemoryStockLocationRepository();
++  const stockLevels = new InMemoryStockLevelRepository();
++  const reservations = new InMemoryReservationRepository();
++  await parts.save(aPart({ sku: 'FLT-200', reorderPoint: 0 }));
++  await parts.save(aPart({ sku: 'CBL-15', name: 'Installation cable 1.5 mm²', reorderPoint: 0 }));
++  await parts.save(aPart({ sku: 'GSK-20', name: 'Gasket 20 mm', reorderPoint: 0 }));
++  await locations.save(aLocation('van-1', { name: 'Van 1', kind: 'van' }));
++  await stockLevels.save(aStockLevel('FLT-200', 'van-1', { onHand: 10, reserved: 1 }));
++  await stockLevels.save(aStockLevel('CBL-15', 'van-1', { onHand: 4 }));
++  await kits.save(aKit('kit-1'));
++  await kits.save(
++    aKit('kit-2', {
++      items: [
++        { sku: 'FLT-200', quantity: 10 },
++        { sku: 'GSK-20', quantity: 1 },
++        { sku: 'CBL-15', quantity: 4 },
++      ],
++    }),
++  );
++  const reserveKit = new ReserveKit(
++    kits,
++    parts,
++    locations,
++    stockLevels,
++    reservations,
++    context.idGenerator,
++    context.clock,
++    context.eventBus,
++  );
++  return { ...context, kits, parts, stockLevels, reservations, reserveKit };
++}
++
++describe('ReserveKit', () => {
++  it('reserves every item of the kit in the kit order', async () => {
++    const { reserveKit, stockLevels, reservations } = await setup();
++
++    const reserved = expectOk(await reserveKit.execute({ kitId: 'kit-1', locationId: 'van-1', reference: 'wo-1' }));
++
++    expect(reserved).toEqual([
++      {
++        id: '00000000-0000-4000-8000-000000000001',
++        sku: 'FLT-200',
++        locationId: 'van-1',
++        qty: 2,
++        reference: 'wo-1',
++        status: 'active',
++        createdAt: '2026-03-02T09:00:00.000Z',
++      },
++      {
++        id: '00000000-0000-4000-8000-000000000002',
++        sku: 'CBL-15',
++        locationId: 'van-1',
++        qty: 3,
++        reference: 'wo-1',
++        status: 'active',
++        createdAt: '2026-03-02T09:00:00.000Z',
++      },
++    ]);
++    expect(await stockLevels.find('FLT-200', 'van-1')).toMatchObject({ onHand: 10, reserved: 3 });
++    expect(await stockLevels.find('CBL-15', 'van-1')).toMatchObject({ onHand: 4, reserved: 3 });
++    expect((await reservations.findById(reserved[1].id))?.status).toBe('active');
++  });
++
++  it('reserves nothing and lists every shortage, counting a never-stocked part as 0 available', async () => {
++    const { reserveKit, stockLevels, eventBus } = await setup();
++
++    const error = expectErr(await reserveKit.execute({ kitId: 'kit-2', locationId: 'van-1', reference: 'wo-1' }));
++
++    expect(error).toMatchObject({
++      code: 'CONFLICT',
++      details: {
++        kitId: 'kit-2',
++        locationId: 'van-1',
++        shortages: [
++          { sku: 'FLT-200', requested: 10, available: 9 },
++          { sku: 'GSK-20', requested: 1, available: 0 },
++        ],
++      },
++    });
++    expect(await stockLevels.find('FLT-200', 'van-1')).toMatchObject({ onHand: 10, reserved: 1 });
++    expect(await stockLevels.find('CBL-15', 'van-1')).toMatchObject({ onHand: 4, reserved: 0 });
++    expect(await stockLevels.find('GSK-20', 'van-1')).toBeUndefined();
++    expect(eventBus.published).toEqual([]);
++  });
++
++  it('refuses a kit with a part that has since been deactivated, reserving nothing', async () => {
++    const { reserveKit, parts, stockLevels } = await setup();
++    const cable = await parts.findBySku('CBL-15');
++    await parts.save(cable!.deactivate());
++
++    const error = expectErr(await reserveKit.execute({ kitId: 'kit-1', locationId: 'van-1', reference: 'wo-1' }));
++
++    expect(error).toMatchObject({ code: 'INVALID_STATE', details: { kitId: 'kit-1', skus: ['CBL-15'] } });
++    expect(await stockLevels.find('FLT-200', 'van-1')).toMatchObject({ reserved: 1 });
++  });
++
++  it('fails with NOT_FOUND for an unknown kit or location', async () => {
++    const { reserveKit } = await setup();
++
++    const unknownKit = await reserveKit.execute({ kitId: 'nope', locationId: 'van-1', reference: 'wo-1' });
++    const unknownLocation = await reserveKit.execute({ kitId: 'kit-1', locationId: 'nope', reference: 'wo-1' });
++
++    expect(expectErr(unknownKit)).toMatchObject({ code: 'NOT_FOUND', details: { kitId: 'nope' } });
++    expect(expectErr(unknownLocation)).toMatchObject({ code: 'NOT_FOUND', details: { locationId: 'nope' } });
++  });
++
++  it('publishes inventory.stock-low for every part left below its reorder point', async () => {
++    const { reserveKit, parts, eventBus } = await setup();
++    await parts.save(aPart({ sku: 'CBL-15', name: 'Installation cable 1.5 mm²', reorderPoint: 2 }));
++
++    expectOk(await reserveKit.execute({ kitId: 'kit-1', locationId: 'van-1', reference: 'wo-1' }));
++
++    expect(eventBus.ofType<StockLowEvent>('inventory.stock-low').map((event) => event.payload)).toEqual([
++      expect.objectContaining({ sku: 'CBL-15', available: 1, reorderPoint: 2 }),
++    ]);
++  });
++});
+diff --git a/test/unit/workorders/use-cases/add-kit.test.ts b/test/unit/workorders/use-cases/add-kit.test.ts
+new file mode 100644
+index 0000000..2bedaa1
+--- /dev/null
++++ b/test/unit/workorders/use-cases/add-kit.test.ts
+@@ -0,0 +1,98 @@
++import { AddKit } from '../../../../src/modules/workorders/application/use-cases/add-kit.js';
++import { InMemoryWorkOrderRepository } from '../../../../src/modules/workorders/infrastructure/persistence/in-memory-work-order.repository.js';
++import { aKit } from '../../../support/builders/inventory.js';
++import { aScheduledWorkOrder, aWorkOrder, workOrderCollaborators } from '../../../support/builders/workorders.js';
++import { expectErr, expectOk } from '../../../support/result.js';
++import { createTestContext } from '../../../support/test-context.js';
++
++async function setup() {
++  const context = createTestContext();
++  const collaborators = await workOrderCollaborators(context);
++  const workOrders = new InMemoryWorkOrderRepository();
++  await workOrders.save(aScheduledWorkOrder('wo-1'));
++  await workOrders.save(expectOk(aWorkOrder('wo-2', { number: 'WO-000002' }).cancel(context.clock.now())));
++  const addKit = new AddKit(workOrders, collaborators.inventory, context.idGenerator);
++  return { ...context, ...collaborators, workOrders, addKit };
++}
++
++describe('AddKit', () => {
++  it('adds one reserved part usage per kit item, in the kit order', async () => {
++    const { addKit, stockLevels, reservations } = await setup();
++
++    const workOrder = expectOk(await addKit.execute({ workOrderId: 'wo-1', kitId: 'kit-1', locationId: 'van-1' }));
++
++    expect(workOrder.partUsages).toEqual([
++      {
++        id: '00000000-0000-4000-8000-000000000003',
++        sku: 'FLT-200',
++        locationId: 'van-1',
++        qty: 2,
++        reservationId: '00000000-0000-4000-8000-000000000001',
++        status: 'reserved',
++      },
++      {
++        id: '00000000-0000-4000-8000-000000000004',
++        sku: 'CBL-15',
++        locationId: 'van-1',
++        qty: 3,
++        reservationId: '00000000-0000-4000-8000-000000000002',
++        status: 'reserved',
++      },
++    ]);
++    expect(await reservations.findById(workOrder.partUsages[1].reservationId)).toMatchObject({ reference: 'wo-1' });
++    expect(await stockLevels.find('FLT-200', 'van-1')).toMatchObject({ reserved: 2 });
++    expect(await stockLevels.find('CBL-15', 'van-1')).toMatchObject({ reserved: 3 });
++  });
++
++  it('adds a second set of part usages when the same kit is added again', async () => {
++    const { addKit, stockLevels } = await setup();
++
++    expectOk(await addKit.execute({ workOrderId: 'wo-1', kitId: 'kit-1', locationId: 'van-1' }));
++    const workOrder = expectOk(await addKit.execute({ workOrderId: 'wo-1', kitId: 'kit-1', locationId: 'van-1' }));
++
++    expect(workOrder.partUsages.map((usage) => usage.sku)).toEqual(['FLT-200', 'CBL-15', 'FLT-200', 'CBL-15']);
++    expect(await stockLevels.find('CBL-15', 'van-1')).toMatchObject({ reserved: 6 });
++  });
++
++  it('passes on the shortages and leaves the work order and stock untouched', async () => {
++    const { addKit, kits, workOrders, stockLevels } = await setup();
++    await kits.save(
++      aKit('kit-big', {
++        items: [
++          { sku: 'FLT-200', quantity: 5 },
++          { sku: 'CBL-15', quantity: 21 },
++        ],
++      }),
++    );
++
++    const error = expectErr(await addKit.execute({ workOrderId: 'wo-1', kitId: 'kit-big', locationId: 'van-1' }));
++
++    expect(error).toMatchObject({
++      code: 'CONFLICT',
++      details: { shortages: [{ sku: 'CBL-15', requested: 21, available: 20 }] },
++    });
++    expect((await workOrders.findById('wo-1'))?.partUsages).toEqual([]);
++    expect(await stockLevels.find('FLT-200', 'van-1')).toMatchObject({ reserved: 0 });
++  });
++
++  it('refuses kits for a closed work order without reserving stock', async () => {
++    const { addKit, stockLevels } = await setup();
++
++    const error = expectErr(await addKit.execute({ workOrderId: 'wo-2', kitId: 'kit-1', locationId: 'van-1' }));
++
++    expect(error).toMatchObject({ code: 'INVALID_STATE', details: { workOrderId: 'wo-2', status: 'cancelled' } });
++    expect(await stockLevels.find('FLT-200', 'van-1')).toMatchObject({ reserved: 0 });
++  });
++
++  it('fails with NOT_FOUND for an unknown work order, kit or location', async () => {
++    const { addKit } = await setup();
++
++    const unknownWorkOrder = await addKit.execute({ workOrderId: 'missing', kitId: 'kit-1', locationId: 'van-1' });
++    const unknownKit = await addKit.execute({ workOrderId: 'wo-1', kitId: 'missing', locationId: 'van-1' });
++    const unknownLocation = await addKit.execute({ workOrderId: 'wo-1', kitId: 'kit-1', locationId: 'missing' });
++
++    expect(expectErr(unknownWorkOrder)).toMatchObject({ code: 'NOT_FOUND', details: { workOrderId: 'missing' } });
++    expect(expectErr(unknownKit)).toMatchObject({ code: 'NOT_FOUND', details: { kitId: 'missing' } });
++    expect(expectErr(unknownLocation)).toMatchObject({ code: 'NOT_FOUND', details: { locationId: 'missing' } });
++  });
++});

@@ -1,0 +1,144 @@
+diff --git a/src/modules/scheduling/application/ports/appointment-repository.ts b/src/modules/scheduling/application/ports/appointment-repository.ts
+index 4e7fb43..c7f07b9 100644
+--- a/src/modules/scheduling/application/ports/appointment-repository.ts
++++ b/src/modules/scheduling/application/ports/appointment-repository.ts
+@@ -1,3 +1,4 @@
++import type { DateRange } from '../../../../shared/kernel/date-range.js';
+ import type { EntityId } from '../../../../shared/kernel/ids.js';
+ import type { Appointment } from '../../domain/appointment.js';
+ 
+@@ -5,5 +6,7 @@ export interface AppointmentRepository {
+   findById(id: EntityId): Promise<Appointment | undefined>;
+   /** Every appointment, booked or cancelled, in the order they were booked. */
+   findAll(): Promise<Appointment[]>;
++  /** Booked appointments that claim some of the time in `period`, in the order they were booked. */
++  findBookedClashing(period: DateRange): Promise<Appointment[]>;
+   save(appointment: Appointment): Promise<void>;
+ }
+diff --git a/src/modules/scheduling/application/use-cases/book-appointment.ts b/src/modules/scheduling/application/use-cases/book-appointment.ts
+index b59f8e5..a78c844 100644
+--- a/src/modules/scheduling/application/use-cases/book-appointment.ts
++++ b/src/modules/scheduling/application/use-cases/book-appointment.ts
+@@ -88,7 +88,7 @@ export class BookAppointment {
+   }
+ 
+   private async findClashingAppointment(technicianId: EntityId, period: DateRange): Promise<Appointment | undefined> {
+-    const appointments = await this.appointments.findAll();
++    const appointments = await this.appointments.findBookedClashing(period);
+     return findClash(appointments, technicianId, period);
+   }
+ }
+diff --git a/src/modules/scheduling/application/use-cases/find-available-technicians.ts b/src/modules/scheduling/application/use-cases/find-available-technicians.ts
+index d10ec87..f00d71a 100644
+--- a/src/modules/scheduling/application/use-cases/find-available-technicians.ts
++++ b/src/modules/scheduling/application/use-cases/find-available-technicians.ts
+@@ -1,10 +1,6 @@
+-import type { DateRange } from '../../../../shared/kernel/date-range.js';
+-import type { EntityId } from '../../../../shared/kernel/ids.js';
+ import { ok, type Result } from '../../../../shared/kernel/result.js';
+-import { findClash } from '../../domain/appointment.js';
+ import { parsePeriod } from '../../domain/period.js';
+ import type { Skill } from '../../domain/skill.js';
+-import type { Technician } from '../../domain/technician.js';
+ import type { TechnicianDto } from '../dto/technician.dto.js';
+ import { toTechnicianDto } from '../dto/technician.mapper.js';
+ import type { AppointmentRepository } from '../ports/appointment-repository.js';
+@@ -38,17 +34,12 @@ export class FindAvailableTechnicians {
+     const technicians = await this.technicians.findAll({ skill: input.skill, active: true });
+     const candidates = technicians.filter((technician) => technician.checkCanTake(input.skill, period.value).ok);
+ 
+-    const available: Technician[] = [];
+-    for (const technician of candidates) {
+-      if (!(await this.hasClash(technician.id, period.value))) {
+-        available.push(technician);
+-      }
++    if (candidates.length === 0) {
++      return ok([]);
+     }
+-    return ok(available.map(toTechnicianDto));
+-  }
+ 
+-  private async hasClash(technicianId: EntityId, period: DateRange): Promise<boolean> {
+-    const appointments = await this.appointments.findAll();
+-    return findClash(appointments, technicianId, period) !== undefined;
++    const clashing = await this.appointments.findBookedClashing(period.value);
++    const busy = new Set(clashing.map((appointment) => appointment.technicianId));
++    return ok(candidates.filter((technician) => !busy.has(technician.id)).map(toTechnicianDto));
+   }
+ }
+diff --git a/src/modules/scheduling/infrastructure/persistence/in-memory-appointment.repository.ts b/src/modules/scheduling/infrastructure/persistence/in-memory-appointment.repository.ts
+index cc4e5ff..c8e1a48 100644
+--- a/src/modules/scheduling/infrastructure/persistence/in-memory-appointment.repository.ts
++++ b/src/modules/scheduling/infrastructure/persistence/in-memory-appointment.repository.ts
+@@ -1,4 +1,5 @@
+ import { InMemoryStore } from '../../../../shared/infrastructure/persistence/in-memory-store.js';
++import type { DateRange } from '../../../../shared/kernel/date-range.js';
+ import type { EntityId } from '../../../../shared/kernel/ids.js';
+ import type { AppointmentRepository } from '../../application/ports/appointment-repository.js';
+ import type { Appointment } from '../../domain/appointment.js';
+@@ -14,6 +15,11 @@ export class InMemoryAppointmentRepository implements AppointmentRepository {
+     return this.appointments.filter();
+   }
+ 
++  async findBookedClashing(period: DateRange): Promise<Appointment[]> {
++    // The predicate runs before items are copied, so only the matches are deep-copied.
++    return this.appointments.filter((appointment) => appointment.isBooked && appointment.clashesWith(period));
++  }
++
+   async save(appointment: Appointment): Promise<void> {
+     this.appointments.set(appointment.id, appointment);
+   }
+diff --git a/test/unit/scheduling/use-cases/find-available-technicians.perf.test.ts b/test/unit/scheduling/use-cases/find-available-technicians.perf.test.ts
+new file mode 100644
+index 0000000..e7106e3
+--- /dev/null
++++ b/test/unit/scheduling/use-cases/find-available-technicians.perf.test.ts
+@@ -0,0 +1,48 @@
++import { FindAvailableTechnicians } from '../../../../src/modules/scheduling/application/use-cases/find-available-technicians.js';
++import { InMemoryAppointmentRepository } from '../../../../src/modules/scheduling/infrastructure/persistence/in-memory-appointment.repository.js';
++import { InMemoryTechnicianRepository } from '../../../../src/modules/scheduling/infrastructure/persistence/in-memory-technician.repository.js';
++import { anAppointment, aTechnician, weekdayShifts } from '../../../support/builders/scheduling.js';
++import { expectOk } from '../../../support/result.js';
++
++const TECHNICIANS = 300;
++const APPOINTMENTS = 3000;
++const HOUR = 3_600_000;
++// Monday, 2 March 2026, 00:00 UTC.
++const MONDAY = Date.UTC(2026, 2, 2);
++
++/** The `index`-th two-hour slot within working hours (07:00-17:00, Monday to Friday) of four weeks. */
++function slot(index: number): { start: string; end: string } {
++  const day = Math.floor(index / 5) % 20;
++  const dayStart = MONDAY + (Math.floor(day / 5) * 7 + (day % 5)) * 24 * HOUR;
++  const start = dayStart + (7 + (index % 5) * 2) * HOUR;
++  return { start: new Date(start).toISOString(), end: new Date(start + 2 * HOUR).toISOString() };
++}
++
++describe('FindAvailableTechnicians on a large data set', () => {
++  it('answers well under 50 ms (median) with 300 technicians and 3,000 appointments', async () => {
++    const technicians = new InMemoryTechnicianRepository();
++    const appointments = new InMemoryAppointmentRepository();
++    for (let index = 0; index < TECHNICIANS; index += 1) {
++      await technicians.save(aTechnician(`t-${index}`, { skills: ['electrical'] }, weekdayShifts('07:00', '17:00')));
++    }
++    for (let index = 0; index < APPOINTMENTS; index += 1) {
++      const { start, end } = slot(index * 7);
++      await appointments.save(anAppointment(`a-${index}`, { technicianId: `t-${index % TECHNICIANS}`, start, end }));
++    }
++    const findAvailable = new FindAvailableTechnicians(technicians, appointments);
++
++    const durations: number[] = [];
++    for (let run = 0; run < 25; run += 1) {
++      const { start, end } = slot(run * 3 + 1);
++      const began = performance.now();
++      const result = expectOk(await findAvailable.execute({ skill: 'electrical', start, end }));
++      const elapsed = performance.now() - began;
++      expect(result.length).toBeGreaterThan(0);
++      if (run >= 5) {
++        durations.push(elapsed);
++      }
++    }
++    durations.sort((a, b) => a - b);
++    expect(durations[Math.floor(durations.length / 2)]).toBeLessThan(50);
++  });
++});

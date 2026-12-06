@@ -1,0 +1,703 @@
+diff --git a/src/middleware/rate-limiter/allow-list.ts b/src/middleware/rate-limiter/allow-list.ts
+new file mode 100644
+index 0000000..0d44ad8
+--- /dev/null
++++ b/src/middleware/rate-limiter/allow-list.ts
+@@ -0,0 +1,192 @@
++/**
++ * @module
++ * Client address parsing and allow-list matching for the Rate Limiter Middleware.
++ */
++
++import type { AddressType } from '../../helper/conninfo'
++import {
++  convertIPv4BinaryToString,
++  convertIPv4MappedIPv6ToIPv4,
++  convertIPv4ToBinary,
++  convertIPv6BinaryToString,
++  convertIPv6ToBinary,
++  distinctRemoteAddr,
++  isIPv4MappedIPv6,
++} from '../../utils/ipaddr'
++
++/**
++ * The client as passed to function entries of `allowList`.
++ */
++export type AllowListRemote = { addr: string; type: AddressType }
++
++/**
++ * An `allowList` entry: `'*'`, a single IPv4/IPv6 address, a CIDR range or a function.
++ */
++export type AllowListEntry = string | ((remote: AllowListRemote) => boolean)
++
++/**
++ * A client address in binary form. IPv4 clients only have `v4`, IPv6 clients only have `v6`,
++ * IPv4-mapped IPv6 clients (`::ffff:a.b.c.d`) have both.
++ */
++type BinaryAddress = { v4?: bigint; v6?: bigint }
++
++/**
++ * The client of the current request, as reported by `getConnInfo`.
++ */
++export type Client = {
++  /** The address exactly as reported. Empty or `undefined` when no address is known. */
++  addr: string | undefined
++  /** The reported address type, or the type derived from `addr`. */
++  type: AddressType
++  /** `addr` in binary form, `undefined` when it is not a valid IP address. */
++  binary: BinaryAddress | undefined
++}
++
++const parseAddress = (addr: string): BinaryAddress | undefined => {
++  try {
++    const type = distinctRemoteAddr(addr)
++    if (type === 'IPv4') {
++      return { v4: convertIPv4ToBinary(addr) }
++    }
++    if (type === 'IPv6') {
++      const v6 = convertIPv6ToBinary(addr)
++      return isIPv4MappedIPv6(v6) ? { v4: convertIPv4MappedIPv6ToIPv4(v6), v6 } : { v6 }
++    }
++  } catch {
++    // Not a valid IP address (e.g. a host name): only function entries can match it.
++  }
++  return undefined
++}
++
++/**
++ * Builds a `Client` from the address and address type reported by `getConnInfo`.
++ */
++export const createClient = (addr: string | undefined, reportedType: AddressType): Client => ({
++  addr,
++  type: reportedType || (addr ? distinctRemoteAddr(addr) : undefined),
++  binary: addr ? parseAddress(addr) : undefined,
++})
++
++/**
++ * The counter key of a client: its IP address in canonical form, so that different spellings of
++ * one address (letter case, leading zeros, `::` compression, IPv4-mapped IPv6) share a counter.
++ */
++export const clientKey = (client: Client): string => {
++  const { binary } = client
++  if (binary?.v4 !== undefined) {
++    return convertIPv4BinaryToString(binary.v4)
++  }
++  if (binary?.v6 !== undefined) {
++    return convertIPv6BinaryToString(binary.v6)
++  }
++  // Not an IP address, or no address at all: all such clients share one counter per value.
++  return client.addr ?? ''
++}
++
++type Range = [network: bigint, mask: bigint]
++
++const createMask = (bits: number, prefix: number): bigint =>
++  ((1n << BigInt(prefix)) - 1n) << BigInt(bits - prefix)
++
++const inRanges = (addr: bigint, ranges: Range[]): boolean => {
++  for (const [network, mask] of ranges) {
++    if ((addr & mask) === network) {
++      return true
++    }
++  }
++  return false
++}
++
++/**
++ * Validates `entries` and builds a function that tells whether a client is allow-listed.
++ *
++ * @throws {TypeError} If an entry is invalid.
++ */
++export const compileAllowList = (entries: AllowListEntry[]): ((client: Client) => boolean) => {
++  let matchAll = false
++  const functions: ((remote: AllowListRemote) => boolean)[] = []
++  const v4Addresses = new Set<bigint>()
++  const v6Addresses = new Set<bigint>()
++  const v4Ranges: Range[] = []
++  const v6Ranges: Range[] = []
++
++  for (const entry of entries) {
++    if (typeof entry === 'function') {
++      functions.push(entry)
++      continue
++    }
++    if (typeof entry !== 'string') {
++      throw new TypeError(`Invalid rule: ${String(entry)}`)
++    }
++    if (entry === '*') {
++      matchAll = true
++      continue
++    }
++
++    const invalid = () => new TypeError(`Invalid rule: ${entry}`)
++    const slash = entry.indexOf('/')
++    const addrStr = slash === -1 ? entry : entry.slice(0, slash)
++    const type = distinctRemoteAddr(addrStr)
++    if (type === undefined) {
++      throw invalid()
++    }
++
++    let isV4 = type === 'IPv4'
++    const bits = isV4 ? 32 : 128
++    let prefix = bits
++    if (slash !== -1) {
++      const prefixStr = entry.slice(slash + 1)
++      if (!/^[0-9]+$/.test(prefixStr) || Number(prefixStr) > bits) {
++        throw invalid()
++      }
++      prefix = Number(prefixStr)
++    }
++
++    let addr: bigint
++    try {
++      addr = isV4 ? convertIPv4ToBinary(addrStr) : convertIPv6ToBinary(addrStr)
++    } catch {
++      throw invalid()
++    }
++
++    // An IPv4-mapped IPv6 address or range (prefix >= 96) is the corresponding IPv4 address or range.
++    if (!isV4 && prefix >= 96 && isIPv4MappedIPv6(addr)) {
++      isV4 = true
++      addr = convertIPv4MappedIPv6ToIPv4(addr)
++      prefix -= 96
++    }
++
++    const entryBits = isV4 ? 32 : 128
++    if (prefix === entryBits) {
++      ;(isV4 ? v4Addresses : v6Addresses).add(addr)
++    } else {
++      const mask = createMask(entryBits, prefix)
++      ;(isV4 ? v4Ranges : v6Ranges).push([addr & mask, mask])
++    }
++  }
++
++  return (client: Client): boolean => {
++    if (matchAll) {
++      return true
++    }
++    const { addr, type, binary } = client
++    if (!addr) {
++      return false
++    }
++    if (binary) {
++      const { v4, v6 } = binary
++      if (v4 !== undefined && (v4Addresses.has(v4) || inRanges(v4, v4Ranges))) {
++        return true
++      }
++      if (v6 !== undefined && (v6Addresses.has(v6) || inRanges(v6, v6Ranges))) {
++        return true
++      }
++    }
++    for (const fn of functions) {
++      if (fn({ addr, type }) === true) {
++        return true
++      }
++    }
++    return false
++  }
++}
+diff --git a/src/middleware/rate-limiter/index.test.ts b/src/middleware/rate-limiter/index.test.ts
+index e5d4185..0999c30 100644
+--- a/src/middleware/rate-limiter/index.test.ts
++++ b/src/middleware/rate-limiter/index.test.ts
+@@ -1,6 +1,9 @@
+ import { rateLimiter } from '.'
+ import type { RateLimitInfo, RateLimitStore } from '.'
++import type { Context } from '../../context'
++import type { AddressType, GetConnInfo } from '../../helper/conninfo'
+ import { Hono } from '../../hono'
++import type { AllowListEntry } from './allow-list'
+ 
+ const keyFromHeader = (c: { req: { header: (name: string) => string | undefined } }) =>
+   c.req.header('x-key') ?? 'anonymous'
+@@ -391,5 +394,327 @@ describe('Rate Limiter Middleware', () => {
+     it('accepts positive integers', () => {
+       expect(() => rateLimiter({ limit: 1, windowMs: 1, keyGenerator })).not.toThrow()
+     })
++
++    it('accepts getConnInfo instead of keyGenerator', () => {
++      expect(() =>
++        rateLimiter({ limit: 1, windowMs: 1, getConnInfo: () => '10.0.0.1' })
++      ).not.toThrow()
++    })
++
++    it('throws a TypeError when allowList is given without getConnInfo', () => {
++      expect(() => rateLimiter({ limit: 1, windowMs: 1, keyGenerator, allowList: ['*'] })).toThrow(
++        TypeError
++      )
++      expect(() => rateLimiter({ limit: 1, windowMs: 1, keyGenerator, allowList: [] })).toThrow(
++        TypeError
++      )
++    })
++
++    it.each(['10.0.0.0/33', '::1/129', '192.168.1.1/abc', '1.2.3', 'not-an-ip'])(
++      'throws `Invalid rule: <entry>` for %s',
++      (entry) => {
++        const create = () =>
++          rateLimiter({ limit: 1, windowMs: 1, getConnInfo: () => '', allowList: [entry] })
++        expect(create).toThrow(TypeError)
++        expect(create).toThrow(`Invalid rule: ${entry}`)
++      }
++    )
++
++    it.each([
++      '10.0.0.0/8/9',
++      '10.0.0.0/',
++      '10.0.0.0/-1',
++      '10.0.0.0/ 8',
++      '/8',
++      '',
++      ' 10.0.0.1',
++      '01.2.3.4',
++      'gg::1',
++      '1:2:3:4:5:6:7:8:9',
++      '::1/1e2',
++    ])('throws a TypeError for the invalid entry %j', (entry) => {
++      expect(() =>
++        rateLimiter({ limit: 1, windowMs: 1, getConnInfo: () => '', allowList: [entry] })
++      ).toThrow(TypeError)
++    })
++
++    it('validates all entries, also after `*`', () => {
++      expect(() =>
++        rateLimiter({ limit: 1, windowMs: 1, getConnInfo: () => '', allowList: ['*', 'x'] })
++      ).toThrow('Invalid rule: x')
++    })
++  })
++
++  describe('per client IP', () => {
++    const ipReq = (app: Hono, ip: string) =>
++      app.request('http://localhost/', { headers: { 'x-ip': ip } })
++    const fromHeader = (c: Context) => c.req.header('x-ip') ?? ''
++
++    it('counts each client IP separately without a keyGenerator', async () => {
++      const app = new Hono()
++      app.use(rateLimiter({ limit: 1, windowMs: 1000, getConnInfo: fromHeader }))
++      app.get('/', (c) => c.text('ok'))
++
++      expect((await ipReq(app, '10.0.0.1')).status).toBe(200)
++      expect((await ipReq(app, '10.0.0.2')).status).toBe(200)
++      expect((await ipReq(app, '::1')).status).toBe(200)
++      expect((await ipReq(app, '10.0.0.1')).status).toBe(429)
++      expect((await ipReq(app, '10.0.0.2')).status).toBe(429)
++      expect((await ipReq(app, '::1')).status).toBe(429)
++    })
++
++    it('uses remote.address of a runtime getConnInfo', async () => {
++      const increment = vi.fn(() => ({ count: 1, resetAt: Date.now() + 1000 }))
++      const getConnInfo: GetConnInfo = () => ({
++        remote: { address: '192.0.2.1', addressType: 'IPv4' },
++      })
++      const app = new Hono()
++      app.use(rateLimiter({ limit: 1, windowMs: 1000, getConnInfo, store: { increment } }))
++      app.get('/', (c) => c.text('ok'))
++
++      await app.request('/')
++      expect(increment).toHaveBeenCalledWith('192.0.2.1', 1000)
++    })
++
++    it('shares a counter between spellings of one address', async () => {
++      const app = new Hono()
++      app.use(rateLimiter({ limit: 1, windowMs: 1000, getConnInfo: fromHeader }))
++      app.get('/', (c) => c.text('ok'))
++
++      expect((await ipReq(app, '2001:db8::1')).status).toBe(200)
++      expect((await ipReq(app, '2001:0DB8:0:0:0:0:0:0001')).status).toBe(429)
++      expect((await ipReq(app, '10.0.0.1')).status).toBe(200)
++      expect((await ipReq(app, '::ffff:10.0.0.1')).status).toBe(429)
++    })
++
++    it('uses the reported value as key when it is not an IP address', async () => {
++      const increment = vi.fn(() => ({ count: 1, resetAt: Date.now() + 1000 }))
++      const app = new Hono()
++      app.use(
++        rateLimiter({ limit: 1, windowMs: 1000, getConnInfo: fromHeader, store: { increment } })
++      )
++      app.get('/', (c) => c.text('ok'))
++
++      await ipReq(app, 'some-host')
++      await app.request('/')
++      expect(increment).toHaveBeenNthCalledWith(1, 'some-host', 1000)
++      expect(increment).toHaveBeenNthCalledWith(2, '', 1000)
++    })
++
++    it('lets keyGenerator decide the key when given', async () => {
++      const app = new Hono()
++      app.use(
++        rateLimiter({
++          limit: 1,
++          windowMs: 1000,
++          getConnInfo: fromHeader,
++          keyGenerator: () => 'everyone',
++        })
++      )
++      app.get('/', (c) => c.text('ok'))
++
++      expect((await ipReq(app, '10.0.0.1')).status).toBe(200)
++      expect((await ipReq(app, '10.0.0.2')).status).toBe(429)
++    })
++
++    it('does not call getConnInfo when it is not needed', async () => {
++      const getConnInfo = vi.fn(() => '10.0.0.1')
++      const app = new Hono()
++      app.use(rateLimiter({ limit: 1, windowMs: 1000, getConnInfo, keyGenerator: () => 'k' }))
++      app.get('/', (c) => c.text('ok'))
++
++      await app.request('/')
++      expect(getConnInfo).not.toHaveBeenCalled()
++    })
++  })
++
++  describe('allowList', () => {
++    /** Returns whether `ip` is allow-listed by `allowList` (and checks that it is limited otherwise). */
++    const matches = async (allowList: AllowListEntry[], ip: string, addressType?: AddressType) => {
++      const app = new Hono()
++      app.use(
++        rateLimiter({
++          limit: 1,
++          windowMs: 1000,
++          keyGenerator: () => 'shared',
++          getConnInfo: () => ({ remote: { address: ip, addressType } }),
++          allowList,
++        })
++      )
++      app.get('/', (c) => c.text(c.get('rateLimit') === undefined ? 'allowed' : 'counted'))
++      const results: string[] = []
++      for (let i = 0; i < 2; i++) {
++        const res = await app.request('/')
++        results.push(res.status === 200 ? await res.text() : String(res.status))
++      }
++      if (results[0] === 'allowed' && results[1] === 'allowed') {
++        return true
++      }
++      expect(results).toEqual(['counted', '429'])
++      return false
++    }
++
++    it.each<[string, string, boolean]>([
++      ['*', '10.0.0.1', true],
++      ['*', '::1', true],
++      ['*', 'some-host', true],
++      // single IPv4
++      ['10.0.0.1', '10.0.0.1', true],
++      ['10.0.0.1', '10.0.0.2', false],
++      ['10.0.0.1', '::ffff:10.0.0.1', true],
++      ['10.0.0.1', '::FFFF:a00:1', true],
++      ['10.0.0.1', '0:0:0:0:0:ffff:10.0.0.1', true],
++      ['10.0.0.1', '::10.0.0.1', false],
++      // single IPv6
++      ['::1', '::1', true],
++      ['::1', '0:0:0:0:0:0:0:1', true],
++      ['::1', '0000:0000:0000:0000:0000:0000:0000:0001', true],
++      ['::1', '::2', false],
++      ['::1', '127.0.0.1', false],
++      ['2001:db8::abcd', '2001:DB8:0:0::ABCD', true],
++      ['2001:0DB8::ABCD', '2001:db8::abcd', true],
++      ['::ffff:10.0.0.1', '10.0.0.1', true],
++      ['::ffff:10.0.0.1', '::ffff:a00:1', true],
++      ['::ffff:a00:1', '10.0.0.1', true],
++      ['::ffff:10.0.0.1', '10.0.0.2', false],
++      // IPv4 ranges
++      ['192.168.1.0/24', '192.168.1.0', true],
++      ['192.168.1.0/24', '192.168.1.255', true],
++      ['192.168.1.0/24', '192.168.2.1', false],
++      ['192.168.1.77/24', '192.168.1.1', true],
++      ['192.168.1.0/24', '::ffff:192.168.1.9', true],
++      ['192.168.1.0/24', '::ffff:192.168.2.9', false],
++      ['192.168.1.0/24', '::192.168.1.9', false],
++      ['0.0.0.0/0', '1.2.3.4', true],
++      ['0.0.0.0/0', '::ffff:1.2.3.4', true],
++      ['0.0.0.0/0', '::1', false],
++      ['10.0.0.1/32', '10.0.0.1', true],
++      ['10.0.0.1/32', '::ffff:10.0.0.1', true],
++      ['10.0.0.1/32', '10.0.0.2', false],
++      ['10.0.0.0/08', '10.255.0.1', true],
++      // IPv6 ranges
++      ['2001:db8::/32', '2001:db8:ffff::1', true],
++      ['2001:db8::/32', '2001:DB9::1', false],
++      ['::/0', '::1', true],
++      ['::/0', '::ffff:10.0.0.1', true],
++      ['::/0', '10.0.0.1', false],
++      ['::/95', '10.0.0.1', false],
++      ['::ffff:0:0/80', '10.0.0.1', false],
++      ['::ffff:0:0/80', '::ffff:10.0.0.1', true],
++      ['::1/128', '0::0001', true],
++      ['::1/128', '::2', false],
++      ['::ffff:10.0.0.1/128', '10.0.0.1', true],
++      // IPv4-mapped IPv6 ranges with a prefix of at least 96 are IPv4 ranges
++      ['::ffff:172.16.0.0/108', '172.31.255.255', true],
++      ['::ffff:172.16.0.0/108', '172.32.0.0', false],
++      ['::ffff:172.16.0.0/108', '::ffff:172.20.0.1', true],
++      ['::ffff:172.16.0.0/108', '::ffff:172.32.0.1', false],
++      ['::ffff:0:0/96', '8.8.8.8', true],
++      ['::ffff:0:0/96', '::1', false],
++      // not an IP address
++      ['10.0.0.1', 'some-host', false],
++      ['::/0', 'some-host', false],
++      ['::/0', 'not:an:ip', false],
++    ])('%s matches %s: %s', async (entry, ip, expected) => {
++      expect(await matches([entry], ip)).toBe(expected)
++    })
++
++    it('matches if at least one entry matches', async () => {
++      const list = ['10.0.0.1', '2001:db8::/32', () => false]
++      expect(await matches(list, '2001:db8::5')).toBe(true)
++      expect(await matches(list, '10.0.0.1')).toBe(true)
++      expect(await matches(list, '10.0.0.2')).toBe(false)
++    })
++
++    it('does not match a client without an address, except for `*`', async () => {
++      const fn = vi.fn(() => true)
++      expect(await matches(['0.0.0.0/0', '::/0', fn], '')).toBe(false)
++      expect(fn).not.toHaveBeenCalled()
++      expect(await matches(['*'], '')).toBe(true)
++    })
++
++    describe('functions', () => {
++      it('receive the address as reported and the reported type', async () => {
++        const fn = vi.fn(() => true)
++        expect(await matches([fn], '::FFFF:10.0.0.1', 'IPv6')).toBe(true)
++        expect(fn).toHaveBeenCalledWith({ addr: '::FFFF:10.0.0.1', type: 'IPv6' })
++      })
++
++      it.each<[string, AddressType]>([
++        ['10.0.0.1', 'IPv4'],
++        ['::1', 'IPv6'],
++        ['::ffff:10.0.0.1', 'IPv6'],
++        ['some-host', undefined],
++      ])('derive the type of %s when none is reported', async (ip, type) => {
++        const fn = vi.fn(() => false)
++        await matches([fn], ip)
++        expect(fn).toHaveBeenCalledWith({ addr: ip, type })
++      })
++
++      it('derive the type when getConnInfo returns a string', async () => {
++        const fn = vi.fn(() => true)
++        const app = new Hono()
++        app.use(
++          rateLimiter({ limit: 1, windowMs: 1000, getConnInfo: () => '::1', allowList: [fn] })
++        )
++        app.get('/', (c) => c.text('ok'))
++        await app.request('/')
++        expect(fn).toHaveBeenCalledWith({ addr: '::1', type: 'IPv6' })
++      })
++
++      it('only match when they return true', async () => {
++        expect(await matches([() => true], '10.0.0.1')).toBe(true)
++        expect(await matches([() => false], '10.0.0.1')).toBe(false)
++        expect(await matches([(() => 'yes') as unknown as () => boolean], '10.0.0.1')).toBe(false)
++      })
++    })
++
++    it('lets allow-listed requests through without counting or headers', async () => {
++      const increment = vi.fn(() => ({ count: 100, resetAt: Date.now() + 1000 }))
++      const app = new Hono()
++      app.use(
++        rateLimiter({
++          limit: 1,
++          windowMs: 1000,
++          getConnInfo: (c) => c.req.header('x-ip') ?? '',
++          allowList: ['127.0.0.1'],
++          store: { increment },
++        })
++      )
++      app.get('/', (c) => c.json({ rateLimit: c.get('rateLimit') ?? null }))
++
++      for (let i = 0; i < 3; i++) {
++        const res = await app.request('/', { headers: { 'x-ip': '127.0.0.1' } })
++        expect(res.status).toBe(200)
++        expect(await res.json()).toEqual({ rateLimit: null })
++        expect(res.headers.get('RateLimit-Limit')).toBeNull()
++        expect(res.headers.get('RateLimit-Remaining')).toBeNull()
++        expect(res.headers.get('RateLimit-Reset')).toBeNull()
++      }
++      expect(increment).not.toHaveBeenCalled()
++
++      const res = await app.request('/', { headers: { 'x-ip': '127.0.0.2' } })
++      expect(res.status).toBe(429)
++      expect(increment).toHaveBeenCalledTimes(1)
++    })
++
++    it('decides by the address from getConnInfo also with a keyGenerator', async () => {
++      const keyGenerator = vi.fn(() => 'k')
++      const app = new Hono()
++      app.use(
++        rateLimiter({
++          limit: 1,
++          windowMs: 1000,
++          keyGenerator,
++          getConnInfo: () => ({ remote: { address: '::1', addressType: 'IPv6' } }),
++          allowList: ['::1'],
++        })
++      )
++      app.get('/', (c) => c.text('ok'))
++
++      expect((await app.request('/')).status).toBe(200)
++      expect((await app.request('/')).status).toBe(200)
++      expect(keyGenerator).not.toHaveBeenCalled()
++    })
+   })
+ })
+diff --git a/src/middleware/rate-limiter/index.ts b/src/middleware/rate-limiter/index.ts
+index 228ffa9..d68a2b7 100644
+--- a/src/middleware/rate-limiter/index.ts
++++ b/src/middleware/rate-limiter/index.ts
+@@ -1,10 +1,19 @@
+ import type {
++  AllowListEntry,
++  AllowListRemote,
+   RateLimiterOptions,
+   RateLimiterVariables,
+   RateLimitInfo,
+   RateLimitStore,
+ } from './rate-limiter'
+-export type { RateLimiterOptions, RateLimiterVariables, RateLimitInfo, RateLimitStore }
++export type {
++  AllowListEntry,
++  AllowListRemote,
++  RateLimiterOptions,
++  RateLimiterVariables,
++  RateLimitInfo,
++  RateLimitStore,
++}
+ export { rateLimiter } from './rate-limiter'
+ 
+ declare module '../..' {
+diff --git a/src/middleware/rate-limiter/rate-limiter.ts b/src/middleware/rate-limiter/rate-limiter.ts
+index 63e9330..e7f0f98 100644
+--- a/src/middleware/rate-limiter/rate-limiter.ts
++++ b/src/middleware/rate-limiter/rate-limiter.ts
+@@ -4,7 +4,12 @@
+  */
+ 
+ import type { Context } from '../../context'
++import type { GetConnInfo } from '../../helper/conninfo'
+ import type { MiddlewareHandler } from '../../types'
++import type { AllowListEntry, Client } from './allow-list'
++import { clientKey, compileAllowList, createClient } from './allow-list'
++
++export type { AllowListEntry, AllowListRemote } from './allow-list'
+ 
+ /**
+  * Rate-limit state of the current request, available as `c.get('rateLimit')`.
+@@ -38,8 +43,22 @@ export type RateLimiterOptions = {
+   limit: number
+   /** Window length in milliseconds. Must be a positive integer. */
+   windowMs: number
+-  /** Identifies the client. Requests with the same key share one counter. */
+-  keyGenerator: (c: Context) => string | Promise<string>
++  /**
++   * Identifies the client. Requests with the same key share one counter.
++   * Defaults to the client IP address reported by `getConnInfo`.
++   */
++  keyGenerator?: (c: Context) => string | Promise<string>
++  /**
++   * Reports the client address: a runtime adapter's `getConnInfo` (its `remote.address` is used),
++   * or a function that returns the client address. Required without `keyGenerator` or with `allowList`.
++   */
++  getConnInfo?: GetConnInfo | ((c: Context) => string)
++  /**
++   * Clients that are never rate-limited, matched by their address from `getConnInfo`:
++   * `'*'`, single IPv4/IPv6 addresses, CIDR ranges and functions. Allow-listed requests are
++   * not counted and get no rate-limit headers. Requires `getConnInfo`.
++   */
++  allowList?: AllowListEntry[]
+   /** Where the counters are kept. Defaults to a new in-memory store. */
+   store?: RateLimitStore
+   /** When it returns `true`, the request is not counted, never limited and gets no rate-limit headers. */
+@@ -115,12 +134,16 @@ const setHeaders = (res: Response, headers: [string, string][]): Response => {
+  * @param {RateLimiterOptions} options - Options for the rate limiter.
+  * @param {number} options.limit - Maximum number of requests per client and window.
+  * @param {number} options.windowMs - Window length in milliseconds.
+- * @param {(c: Context) => string | Promise<string>} options.keyGenerator - Identifies the client.
++ * @param {(c: Context) => string | Promise<string>} [options.keyGenerator] - Identifies the client. Defaults to the client IP address.
++ * @param {GetConnInfo | ((c: Context) => string)} [options.getConnInfo] - Reports the client address.
++ * @param {AllowListEntry[]} [options.allowList] - Clients that are never rate-limited.
+  * @param {RateLimitStore} [options.store] - Where the counters are kept. Defaults to an in-memory store.
+  * @param {(c: Context) => boolean | Promise<boolean>} [options.skip] - Skips counting and limiting when it returns `true`.
+  * @param {(c: Context, info: RateLimitInfo) => Response | Promise<Response>} [options.onLimited] - Builds the response for a limited request.
+  * @returns {MiddlewareHandler} The middleware handler function.
+- * @throws {TypeError} If `limit` or `windowMs` is not a positive integer.
++ * @throws {TypeError} If `limit` or `windowMs` is not a positive integer, if neither `keyGenerator`
++ * nor `getConnInfo` is given, if `allowList` is given without `getConnInfo`, or if an `allowList`
++ * entry is invalid.
+  *
+  * @example
+  * ```ts
+@@ -136,12 +159,24 @@ const setHeaders = (res: Response, headers: [string, string][]): Response => {
+  * )
+  *
+  * app.get('/api/status', (c) => c.json(c.get('rateLimit')))
++ *
++ * // Per client IP, except health checks and the office network
++ * import { getConnInfo } from 'hono/cloudflare-workers'
++ *
++ * app.use(
++ *   rateLimiter({
++ *     limit: 100,
++ *     windowMs: 60_000,
++ *     getConnInfo,
++ *     allowList: ['127.0.0.1', '::1', '203.0.113.0/24', '2001:db8::/32'],
++ *   })
++ * )
+  * ```
+  */
+ export const rateLimiter = (
+   options: RateLimiterOptions
+ ): MiddlewareHandler<{ Variables: RateLimiterVariables }> => {
+-  const { limit, windowMs, keyGenerator, skip, onLimited } = options ?? {}
++  const { limit, windowMs, keyGenerator, getConnInfo, allowList, skip, onLimited } = options ?? {}
+ 
+   if (!isPositiveInteger(limit)) {
+     throw new TypeError(`rateLimiter: "limit" must be a positive integer, got ${String(limit)}`)
+@@ -151,9 +186,32 @@ export const rateLimiter = (
+       `rateLimiter: "windowMs" must be a positive integer, got ${String(windowMs)}`
+     )
+   }
+-  if (typeof keyGenerator !== 'function') {
++  if (keyGenerator !== undefined && typeof keyGenerator !== 'function') {
+     throw new TypeError('rateLimiter: "keyGenerator" must be a function')
+   }
++  if (getConnInfo !== undefined && typeof getConnInfo !== 'function') {
++    throw new TypeError('rateLimiter: "getConnInfo" must be a function')
++  }
++  if (!keyGenerator && !getConnInfo) {
++    throw new TypeError('rateLimiter: "keyGenerator" or "getConnInfo" must be given')
++  }
++  if (allowList !== undefined) {
++    if (!Array.isArray(allowList)) {
++      throw new TypeError('rateLimiter: "allowList" must be an array')
++    }
++    if (!getConnInfo) {
++      throw new TypeError('rateLimiter: "allowList" requires "getConnInfo"')
++    }
++  }
++  const isAllowListed = allowList?.length ? compileAllowList(allowList) : undefined
++
++  const getClient = (c: Context): Client => {
++    const info = (getConnInfo as NonNullable<typeof getConnInfo>)(c)
++    if (typeof info === 'string') {
++      return createClient(info, undefined)
++    }
++    return createClient(info?.remote?.address, info?.remote?.addressType)
++  }
+ 
+   const store: RateLimitStore = options.store ?? new MemoryStore()
+ 
+@@ -163,7 +221,15 @@ export const rateLimiter = (
+       return
+     }
+ 
+-    const key = await keyGenerator(c)
++    // `getConnInfo` is only consulted when its result is needed.
++    const client = isAllowListed || !keyGenerator ? getClient(c) : undefined
++
++    if (isAllowListed && isAllowListed(client as Client)) {
++      await next()
++      return
++    }
++
++    const key = keyGenerator ? await keyGenerator(c) : clientKey(client as Client)
+     const { count, resetAt } = await store.increment(key, windowMs)
+ 
+     const info: RateLimitInfo = {
