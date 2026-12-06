@@ -35,16 +35,14 @@ type Skill = 'electrical' | 'plumbing' | 'hvac' | 'general';
 
 const eur = (amount: number): Money => ({ amount, currency: 'EUR' });
 
-const VISITS = [
-  '2026-03-03',
-  '2026-03-04',
-  '2026-03-05',
-  '2026-03-06',
-  '2026-03-09',
-  '2026-03-10',
-  '2026-03-11',
-  '2026-03-12',
-];
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/** Working days from Tuesday of next week as `YYYY-MM-DD`, so that visits always lie in the future. */
+function upcomingVisitDays(): string[] {
+  const today = Math.floor(Date.now() / DAY_MS) * DAY_MS;
+  const nextMonday = today + ((8 - new Date(today).getUTCDay()) % 7 || 7) * DAY_MS;
+  return [1, 2, 3, 4, 7, 8, 9, 10].map((days) => new Date(nextMonday + days * DAY_MS).toISOString().slice(0, 10));
+}
 
 describe('GET /work-orders/:id/estimate', () => {
   let app: FastifyInstance;
@@ -54,7 +52,7 @@ describe('GET /work-orders/:id/estimate', () => {
 
   beforeEach(async () => {
     app = buildApp();
-    visits = [...VISITS];
+    visits = upcomingVisitDays();
     const technician = await post('/technicians', {
       name: 'Mara Lindqvist',
       skills: ['electrical', 'plumbing', 'hvac', 'general'],

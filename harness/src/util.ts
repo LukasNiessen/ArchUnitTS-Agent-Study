@@ -37,6 +37,9 @@ export function cleanEnv(extra: Record<string, string> = {}): Record<string, str
 		PATH: [nodeBin, '/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin', '/usr/sbin', '/sbin'].join(':'),
 		TMPDIR: process.env.TMPDIR ?? '/tmp',
 		DISABLE_AUTOUPDATER: '1',
+		// Up to 12 agents and their test runs share 18 cores; vitest defaults to (cores - 1) workers per run, which drove the
+		// load average to ~200 in pilot 2. Identical for every arm, harness, CI and evaluation run.
+		VITEST_MAX_WORKERS: '4',
 		...extra,
 	};
 }

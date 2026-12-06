@@ -14,6 +14,13 @@ interface ErrorBody {
 }
 
 const WEEKDAYS = [1, 2, 3, 4, 5];
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/** Midnight UTC of the first Monday after now, so that all appointments lie in the coming weeks. */
+function nextMonday(): number {
+  const today = Math.floor(Date.now() / DAY_MS) * DAY_MS;
+  return today + ((8 - new Date(today).getUTCDay()) % 7 || 7) * DAY_MS;
+}
 
 async function registerTechnician(app: FastifyInstance, name: string, skills: string[]): Promise<Technician> {
   const response = await app.inject({ method: 'POST', url: '/technicians', payload: { name, skills } });
@@ -78,25 +85,19 @@ async function availableNames(app: FastifyInstance, skill: string, start: string
 }
 
 describe('GET /technicians/available', () => {
-  let app: FastifyInstance;
-
-  beforeEach(() => {
-    app = buildApp();
-  });
-
-  afterEach(async () => {
-    await app.close();
-  });
-
   describe('results', () => {
-    // Tuesday, 3 March 2026
-    const START = '2026-03-03T10:00:00.000Z';
-    const END = '2026-03-03T12:00:00.000Z';
+    // Tuesday of next week
+    const TUESDAY = new Date(nextMonday() + DAY_MS).toISOString().slice(0, 10);
+    const at = (time: string) => `${TUESDAY}T${time}:00.000Z`;
+    const START = at('10:00');
+    const END = at('12:00');
 
+    let app: FastifyInstance;
     let customerId: string;
     let technicians: Record<string, Technician>;
 
     beforeEach(async () => {
+      app = buildApp();
       customerId = await createCustomer(app);
       technicians = {};
       const add = async (name: string, skills: string[], shifts = weekdayShifts('08:00', '16:00')) => {
@@ -125,11 +126,15 @@ describe('GET /technicians/available', () => {
       await book(app, cleo.id, customerId, START, END);
       const deactivated = await app.inject({ method: 'POST', url: `/technicians/${eli.id}/deactivate` });
       expect(deactivated.statusCode).toBe(200);
-      await book(app, fay.id, customerId, '2026-03-03T08:00:00.000Z', START);
-      await book(app, fay.id, customerId, END, '2026-03-03T14:00:00.000Z');
+      await book(app, fay.id, customerId, at('08:00'), START);
+      await book(app, fay.id, customerId, END, at('14:00'));
       await cancel(app, await book(app, gus.id, customerId, START, END));
-      await book(app, jo.id, customerId, '2026-03-03T11:00:00.000Z', '2026-03-03T11:30:00.000Z');
-      await book(app, kai.id, customerId, '2026-03-03T09:00:00.000Z', '2026-03-03T10:30:00.000Z');
+      await book(app, jo.id, customerId, at('11:00'), at('11:30'));
+      await book(app, kai.id, customerId, at('09:00'), at('10:30'));
+    });
+
+    afterEach(async () => {
+      await app.close();
     });
 
     it('lists the technicians who are free, in registration order', async () => {
@@ -145,25 +150,24 @@ describe('GET /technicians/available', () => {
     });
 
     it('accepts times with an offset', async () => {
-      expect(await availableNames(app, 'electrical', '2026-03-03T11:00:00+01:00', '2026-03-03T13:00:00+01:00')).toEqual(
+      expect(await availableNames(app, 'electrical', `${TUESDAY}T11:00:00+01:00`, `${TUESDAY}T13:00:00+01:00`)).toEqual(
         ['Ada Brandt', 'Fay Moreau', 'Gus Lindgren', 'Lea Fischer'],
       );
     });
 
     it('filters by the requested skill', async () => {
       expect(await availableNames(app, 'hvac', START, END)).toEqual(['Lea Fischer']);
-      expect(await availableNames(app, 'hvac', '2026-03-03T14:00:00.000Z', '2026-03-03T15:00:00.000Z')).toEqual([
+      expect(await availableNames(app, 'hvac', at('14:00'), at('15:00'))).toEqual([
         'Cleo Varga',
         'Lea Fischer',
       ]);
       expect(await availableNames(app, 'plumbing', START, END)).toEqual(['Ben Okafor']);
-      const general = await availableNames(app, 'general', '2026-03-03T13:00:00.000Z', '2026-03-03T15:00:00.000Z');
-      expect(general).toEqual([]);
+      expect(await availableNames(app, 'general', at('13:00'), at('15:00'))).toEqual([]);
     });
 
     it('reflects a booking and a cancellation right away', async () => {
       const ada = technicians['Ada Brandt'];
-      const appointmentId = await book(app, ada.id, customerId, '2026-03-03T11:45:00.000Z', '2026-03-03T13:00:00.000Z');
+      const appointmentId = await book(app, ada.id, customerId, at('11:45'), at('13:00'));
 
       expect(await availableNames(app, 'electrical', START, END)).toEqual([
         'Fay Moreau',
@@ -220,9 +224,7 @@ describe('GET /technicians/available', () => {
     it('keeps refusing clashing bookings and accepting adjacent ones', async () => {
       const fay = technicians['Fay Moreau'];
 
-      const clash = await app.inject(
-        bookingRequest(fay.id, customerId, '2026-03-03T11:00:00.000Z', '2026-03-03T12:30:00.000Z'),
-      );
+      const clash = await app.inject(bookingRequest(fay.id, customerId, at('11:00'), at('12:30')));
       expect(clash.statusCode).toBe(409);
       expect(clash.json<ErrorBody>().error.code).toBe('CONFLICT');
 
@@ -241,7 +243,7 @@ describe('GET /technicians/available', () => {
     it('rejects malformed lookups as before', async () => {
       const cases: Record<string, string>[] = [
         { skill: 'electrical', start: 'tomorrow', end: END },
-        { skill: 'electrical', start: START, end: '2026-03-03T12:00:00' },
+        { skill: 'electrical', start: START, end: `${TUESDAY}T12:00:00` },
         { skill: 'electrical', start: END, end: START },
         { skill: 'electrical', start: START, end: START },
         { skill: 'carpentry', start: START, end: END },
@@ -258,15 +260,18 @@ describe('GET /technicians/available', () => {
   describe('performance', () => {
     const TECHNICIANS = 300;
     const APPOINTMENTS_PER_TECHNICIAN = 10;
+    const APPOINTMENTS = TECHNICIANS * APPOINTMENTS_PER_TECHNICIAN;
     const WORKING_DAYS = 20;
     const WARM_UP_REQUESTS = 5;
     const MEASURED_REQUESTS = 20;
     const LIMIT_MS = 50;
-    // Monday, 2 March 2026; four weeks of working days follow.
-    const FIRST_MONDAY = Date.UTC(2026, 2, 2);
-    const DAY_MS = 24 * 60 * 60 * 1000;
+    // Building the data set is not measured; it only has to finish within this generous deadline.
+    const SETUP_DEADLINE_MS = 300_000;
+    const MEASUREMENT_TIMEOUT_MS = 180_000;
     const HOUR_MS = 60 * 60 * 1000;
     const OTHER_SKILLS = ['electrical', 'plumbing', 'hvac'];
+    // The coming four weeks of working days, starting on Monday of next week.
+    const FIRST_MONDAY = nextMonday();
 
     /** The `index`-th working day (Monday to Friday) from FIRST_MONDAY, at midnight UTC. */
     function workingDay(index: number): number {
@@ -280,37 +285,71 @@ describe('GET /technicians/available', () => {
       return { start, end: start + 2 * HOUR_MS };
     }
 
-    /** Lookup `q`: two hours on varying days and times, always within the shifts. */
+    /** Lookup `q`: a different two-hour slot for every `q` below 25, always within the shifts. */
     function lookupOf(q: number): { start: number; end: number } {
       const day = workingDay((q * 7) % WORKING_DAYS);
       const start = day + (8 + (q % 4) * 2) * HOUR_MS + (q % 3) * 15 * 60 * 1000;
       return { start, end: start + 2 * HOUR_MS };
     }
 
-    const APPOINTMENTS = TECHNICIANS * APPOINTMENTS_PER_TECHNICIAN;
+    let app: FastifyInstance;
+    const ids: string[] = [];
+    let setupError: Error | undefined;
+
+    /** Registers the technicians and books the appointments; fails with a setup error after SETUP_DEADLINE_MS. */
+    async function buildDataSet(): Promise<void> {
+      const started = performance.now();
+      const checkDeadline = (progress: string) => {
+        if (performance.now() - started > SETUP_DEADLINE_MS) {
+          throw new Error(`Setup error: data set not built within ${SETUP_DEADLINE_MS / 1000} s (${progress})`);
+        }
+      };
+
+      const customerId = await createCustomer(app);
+      for (let i = 0; i < TECHNICIANS; i += 1) {
+        const technician = await registerTechnician(app, `Technician ${String(i + 1).padStart(3, '0')}`, [
+          'general',
+          OTHER_SKILLS[i % OTHER_SKILLS.length],
+        ]);
+        await setShifts(app, technician.id, weekdayShifts('07:00', '17:00'));
+        ids.push(technician.id);
+        checkDeadline(`${ids.length} of ${TECHNICIANS} technicians registered`);
+      }
+      let booked = 0;
+      for (let j = 0; j < APPOINTMENTS_PER_TECHNICIAN; j += 1) {
+        for (let i = 0; i < TECHNICIANS; i += 1) {
+          const { start, end } = appointmentOf(i, j);
+          const response = await app.inject(
+            bookingRequest(ids[i], customerId, new Date(start).toISOString(), new Date(end).toISOString(), 'general'),
+          );
+          expect(response.statusCode).toBe(201);
+          booked += 1;
+          checkDeadline(`${booked} of ${APPOINTMENTS} appointments booked`);
+        }
+      }
+    }
+
+    beforeAll(async () => {
+      app = buildApp();
+      try {
+        await buildDataSet();
+      } catch (error) {
+        setupError = error instanceof Error ? error : new Error(String(error));
+      }
+    }, SETUP_DEADLINE_MS + 60_000);
+
+    afterAll(async () => {
+      await app.close();
+    });
 
     it(
       `answers within ${LIMIT_MS} ms (median) with ${TECHNICIANS} technicians and ${APPOINTMENTS} appointments`,
       async () => {
-        const customerId = await createCustomer(app);
-        const ids: string[] = [];
-        for (let i = 0; i < TECHNICIANS; i += 1) {
-          const technician = await registerTechnician(app, `Technician ${String(i + 1).padStart(3, '0')}`, [
-            'general',
-            OTHER_SKILLS[i % OTHER_SKILLS.length],
-          ]);
-          await setShifts(app, technician.id, weekdayShifts('07:00', '17:00'));
-          ids.push(technician.id);
+        if (setupError) {
+          throw setupError;
         }
-        for (let j = 0; j < APPOINTMENTS_PER_TECHNICIAN; j += 1) {
-          for (let i = 0; i < TECHNICIANS; i += 1) {
-            const { start, end } = appointmentOf(i, j);
-            const response = await app.inject(
-              bookingRequest(ids[i], customerId, new Date(start).toISOString(), new Date(end).toISOString(), 'general'),
-            );
-            expect(response.statusCode).toBe(201);
-          }
-        }
+        const lookups = Array.from({ length: WARM_UP_REQUESTS + MEASURED_REQUESTS }, (_, q) => lookupOf(q));
+        expect(new Set(lookups.map((lookup) => lookup.start)).size).toBe(lookups.length);
 
         const expectedFor = (lookup: { start: number; end: number }) =>
           ids.filter((_, i) => {
@@ -325,8 +364,7 @@ describe('GET /technicians/available', () => {
 
         const durations: number[] = [];
         let slow = 0;
-        for (let q = 0; q < WARM_UP_REQUESTS + MEASURED_REQUESTS; q += 1) {
-          const lookup = lookupOf(q);
+        for (const [q, lookup] of lookups.entries()) {
           const query = {
             skill: 'general',
             start: new Date(lookup.start).toISOString(),
@@ -356,7 +394,7 @@ describe('GET /technicians/available', () => {
         const median = (sorted[MEASURED_REQUESTS / 2 - 1] + sorted[MEASURED_REQUESTS / 2]) / 2;
         expect(median, `median ${median.toFixed(1)} ms: ${timings}`).toBeLessThan(LIMIT_MS);
       },
-      600_000,
+      MEASUREMENT_TIMEOUT_MS,
     );
   });
 });

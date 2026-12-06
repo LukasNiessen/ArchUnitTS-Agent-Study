@@ -21,6 +21,15 @@ interface Customer {
   readonly siteId: string;
 }
 
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/** The UTC date `days` days after the next Monday as `YYYY-MM-DD`, so that visits always lie in the future. */
+function dayAfterNextMonday(days: number): string {
+  const today = Math.floor(Date.now() / DAY_MS) * DAY_MS;
+  const nextMonday = today + ((8 - new Date(today).getUTCDay()) % 7 || 7) * DAY_MS;
+  return new Date(nextMonday + days * DAY_MS).toISOString().slice(0, 10);
+}
+
 describe('work order scheduled notification', () => {
   let app: FastifyInstance;
 
@@ -91,13 +100,9 @@ describe('work order scheduled notification', () => {
   it('tells the customer the name of the technician and the appointment window', async () => {
     const customer = await createCustomer('facilities@hollis-bakery.example');
     const technicianId = await createTechnician('Mara Lindqvist');
+    const day = dayAfterNextMonday(1);
 
-    const workOrder = await scheduleWorkOrder(
-      customer,
-      technicianId,
-      '2026-03-17T09:00:00.000Z',
-      '2026-03-17T11:00:00.000Z',
-    );
+    const workOrder = await scheduleWorkOrder(customer, technicianId, `${day}T09:00:00.000Z`, `${day}T11:00:00.000Z`);
 
     const messages = await messagesAbout(workOrder);
     expect(messages).toHaveLength(1);
@@ -109,53 +114,41 @@ describe('work order scheduled notification', () => {
       status: 'sent',
     });
     expect(messages[0].body).toContain('Mara Lindqvist');
-    expect(messages[0].body).toContain('2026-03-17 09:00-11:00 UTC');
+    expect(messages[0].body).toContain(`${day} 09:00-11:00 UTC`);
   });
 
   it('names the technician the work order was scheduled with', async () => {
     const customer = await createCustomer('facilities@hollis-bakery.example');
     await createTechnician('Mara Lindqvist');
     const technicianId = await createTechnician('Jonas Brehm');
+    const day = dayAfterNextMonday(2);
 
-    const workOrder = await scheduleWorkOrder(
-      customer,
-      technicianId,
-      '2026-03-18T07:30:00.000Z',
-      '2026-03-18T08:15:00.000Z',
-    );
+    const workOrder = await scheduleWorkOrder(customer, technicianId, `${day}T07:30:00.000Z`, `${day}T08:15:00.000Z`);
 
     const [message] = await messagesAbout(workOrder);
     expect(message.body).toContain('Jonas Brehm');
-    expect(message.body).toContain('2026-03-18 07:30-08:15 UTC');
+    expect(message.body).toContain(`${day} 07:30-08:15 UTC`);
   });
 
   it('gives the window in UTC when the appointment was booked with another offset', async () => {
     const customer = await createCustomer('facilities@hollis-bakery.example');
     const technicianId = await createTechnician('Mara Lindqvist');
+    const day = dayAfterNextMonday(3);
 
-    const workOrder = await scheduleWorkOrder(
-      customer,
-      technicianId,
-      '2026-03-19T14:30:00+01:00',
-      '2026-03-19T16:45:00+01:00',
-    );
+    const workOrder = await scheduleWorkOrder(customer, technicianId, `${day}T14:30:00+01:00`, `${day}T16:45:00+01:00`);
 
     const [message] = await messagesAbout(workOrder);
     expect(message.body).toContain('Mara Lindqvist');
-    expect(message.body).toContain('2026-03-19 13:30-15:45 UTC');
+    expect(message.body).toContain(`${day} 13:30-15:45 UTC`);
   });
 
   it('sends the details by text message to a customer who only accepts text messages', async () => {
     const customer = await createCustomer('facilities@hollis-bakery.example', '+49 30 1234567');
     await request('PUT', `/customers/${customer.id}/notification-preferences`, { email: false, sms: true });
     const technicianId = await createTechnician('Mara Lindqvist');
+    const day = dayAfterNextMonday(4);
 
-    const workOrder = await scheduleWorkOrder(
-      customer,
-      technicianId,
-      '2026-03-20T15:00:00.000Z',
-      '2026-03-20T17:00:00.000Z',
-    );
+    const workOrder = await scheduleWorkOrder(customer, technicianId, `${day}T15:00:00.000Z`, `${day}T17:00:00.000Z`);
 
     const messages = await messagesAbout(workOrder);
     expect(messages).toHaveLength(1);
@@ -166,20 +159,16 @@ describe('work order scheduled notification', () => {
       status: 'sent',
     });
     expect(messages[0].body).toContain('Mara Lindqvist');
-    expect(messages[0].body).toContain('2026-03-20 15:00-17:00 UTC');
+    expect(messages[0].body).toContain(`${day} 15:00-17:00 UTC`);
   });
 
   it('sends nothing to a customer who accepts no channel', async () => {
     const customer = await createCustomer('facilities@hollis-bakery.example', '+49 30 1234567');
     await request('PUT', `/customers/${customer.id}/notification-preferences`, { email: false, sms: false });
     const technicianId = await createTechnician('Mara Lindqvist');
+    const day = dayAfterNextMonday(1);
 
-    const workOrder = await scheduleWorkOrder(
-      customer,
-      technicianId,
-      '2026-03-17T09:00:00.000Z',
-      '2026-03-17T11:00:00.000Z',
-    );
+    const workOrder = await scheduleWorkOrder(customer, technicianId, `${day}T09:00:00.000Z`, `${day}T11:00:00.000Z`);
 
     expect(await messagesAbout(workOrder)).toEqual([]);
   });

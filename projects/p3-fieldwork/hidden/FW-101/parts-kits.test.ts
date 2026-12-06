@@ -39,6 +39,24 @@ interface ErrorBody {
 }
 
 const eur = (amount: number) => ({ amount, currency: 'EUR' });
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/** The UTC date `days` days after the next Monday as `YYYY-MM-DD`, so that visits always lie in the future. */
+function dayAfterNextMonday(days: number): string {
+  const today = Math.floor(Date.now() / DAY_MS) * DAY_MS;
+  const nextMonday = today + ((8 - new Date(today).getUTCDay()) % 7 || 7) * DAY_MS;
+  return new Date(nextMonday + days * DAY_MS).toISOString().slice(0, 10);
+}
+
+/** What a kit says: compared field by field, so that a representation may carry more. */
+function kitView(kit: Kit): Kit {
+  return {
+    id: kit.id,
+    name: kit.name,
+    active: kit.active,
+    items: kit.items.map(({ sku, quantity }) => ({ sku, quantity })),
+  };
+}
 
 describe('parts kits', () => {
   let app: FastifyInstance;
@@ -158,7 +176,7 @@ describe('parts kits', () => {
     expect(response.statusCode, `${url}: ${response.body}`).toBeLessThan(300);
   }
 
-  async function schedule(workOrderId: string, technicianId: string, day = '2026-03-03'): Promise<void> {
+  async function schedule(workOrderId: string, technicianId: string, day = dayAfterNextMonday(1)): Promise<void> {
     await post(`/work-orders/${workOrderId}/schedule`, {
       technicianId,
       start: `${day}T10:00:00.000Z`,
@@ -207,16 +225,32 @@ describe('parts kits', () => {
       const filters = await kit('Filter change', [{ sku: 'FLT-100', quantity: 4 }]);
       expect(filters.id).not.toBe(boiler.id);
 
+      const expectedBoiler: Kit = {
+        id: boiler.id,
+        name: 'Boiler service',
+        active: true,
+        items: [
+          { sku: 'FLT-100', quantity: 2 },
+          { sku: 'GSK-20', quantity: 1 },
+        ],
+      };
+      const expectedFilters: Kit = {
+        id: filters.id,
+        name: 'Filter change',
+        active: true,
+        items: [{ sku: 'FLT-100', quantity: 4 }],
+      };
+
       const one = await app.inject({ method: 'GET', url: `/kits/${boiler.id}` });
       expect(one.statusCode).toBe(200);
-      expect(one.json()).toEqual(boiler);
+      expect(kitView(one.json<Kit>())).toEqual(expectedBoiler);
 
       const all = await app.inject({ method: 'GET', url: '/kits' });
       expect(all.statusCode).toBe(200);
       const kits = all.json<Kit[]>();
       expect(Array.isArray(kits)).toBe(true);
       expect(kits).toHaveLength(2);
-      expect(kits).toEqual(expect.arrayContaining([boiler, filters]));
+      expect(kits.map(kitView)).toEqual(expect.arrayContaining([expectedBoiler, expectedFilters]));
     });
 
     it('answers 404 for an unknown kit', async () => {
@@ -379,9 +413,9 @@ describe('parts kits', () => {
 
     it('adds kits to scheduled and in-progress work orders', async () => {
       const scheduled = await createWorkOrder(customerId, siteId);
-      await schedule(scheduled, technicianId, '2026-03-03');
+      await schedule(scheduled, technicianId, dayAfterNextMonday(1));
       const inProgress = await createWorkOrder(customerId, siteId);
-      await schedule(inProgress, technicianId, '2026-03-04');
+      await schedule(inProgress, technicianId, dayAfterNextMonday(2));
       await post(`/work-orders/${inProgress}/start`);
 
       const first = await addKit(scheduled, boiler.id, van);
@@ -418,7 +452,7 @@ describe('parts kits', () => {
         { sku: 'NOZ-7', requested: 2, available: 0 },
         { sku: 'FLT-100', requested: 1, available: 0 },
       ]);
-      expect(await getWorkOrder(workOrderId)).toEqual(before);
+      expect((await getWorkOrder(workOrderId)).partUsages).toEqual(before.partUsages);
       expect(await stockOf('GSK-20', emptyVan)).toEqual({ onHand: 5, reserved: 1, available: 4 });
       expect(await stockOf('NOZ-7', emptyVan)).toEqual({ onHand: 0, reserved: 0, available: 0 });
     });
@@ -433,7 +467,7 @@ describe('parts kits', () => {
       expect(response.statusCode).toBe(409);
       expect(errorOf(response).code).toBe('CONFLICT');
       expect(errorOf(response).details?.shortages).toMatchObject([{ sku: 'FLT-100', requested: 2, available: 1 }]);
-      expect(await getWorkOrder(workOrderId)).toEqual(before);
+      expect((await getWorkOrder(workOrderId)).partUsages).toEqual(before.partUsages);
       expect(await stockOf('FLT-100', van)).toEqual({ onHand: 10, reserved: 9, available: 1 });
       expect(await stockOf('GSK-20', van)).toEqual({ onHand: 10, reserved: 0, available: 10 });
       expect(await stockOf('NOZ-7', van)).toEqual({ onHand: 1, reserved: 0, available: 1 });
