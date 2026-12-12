@@ -438,7 +438,7 @@ sweep and the pooled data). "Core" means the four core models and all four arms:
 - **Wall time under load:** wall-clock outcomes were measured while 12 chains and their test suites shared one machine, at load averages up to about 430. Arms within a block ran concurrently, so they shared the load, but absolute times are inflated and noisy.
 
 **Conflict of interest and self-study:**
-- The ArchUnitTS author commissioned the study.
+- The authors maintain ArchUnitTS and commissioned the study.
 - A Claude model designed and ran it, and Claude models are also subjects.
 - Mitigations:
   - pre-registration before any main-run data existed;

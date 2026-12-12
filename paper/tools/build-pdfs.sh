@@ -7,7 +7,7 @@ HERE="$(cd "$(dirname "$0")/.." && pwd)"
 CHROME="${CHROME:-/Applications/Google Chrome.app/Contents/MacOS/Google Chrome}"
 PROFILE="$(mktemp -d)"
 : "${MDIT:?set MDIT to a markdown-it package directory}"
-MDIT="$MDIT" node "$HERE/tools/md2html.cjs" "$HERE/paper.md" "$HERE/paper.html" "Lukas Niessen · December 2026 · Pre-registered study report"
+MDIT="$MDIT" node "$HERE/tools/md2html.cjs" "$HERE/paper.md" "$HERE/paper.html" "Lukas Niessen, Tristan Kruse, Jan Heimann · December 2026 · Pre-registered study report"
 for f in "$HERE/paper.html" "$HERE/companion/guardrails.html"; do
   "$CHROME" --headless=new --disable-gpu --no-first-run --no-default-browser-check --no-pdf-header-footer \
     --user-data-dir="$PROFILE" --print-to-pdf="${f%.html}.pdf" "file://$f" 2>&1 | grep "bytes written" || true
