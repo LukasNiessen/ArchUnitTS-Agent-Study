@@ -22,7 +22,8 @@ sys.path.insert(0, str(ROOT / "analysis"))
 from build_dataset import CODEX_MODEL, PRICING, usd_list  # noqa: E402
 
 DER = ROOT / "data" / "derived"
-ORCH_DIR = Path.home() / ".claude" / "projects" / "-Users-study-Repos-Private-ArchUnitTS"
+# The orchestrator's own Claude Code session log on the study machine (not part of the published data).
+ORCH_DIR = Path.home() / ".claude" / "projects" / ("-" + str(Path.home() / "Repos/Private/ArchUnitTS").strip("/").replace("/", "-"))
 ORCH_SESSION = "eee89d71-5482-49f5-ba98-0b112d624b17"
 TOK = ["input", "cacheWrite", "cacheRead", "output", "reasoning"]
 

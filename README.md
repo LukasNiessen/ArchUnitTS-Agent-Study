@@ -54,8 +54,11 @@ took effect: the sandbox blocked every config write and the permission system re
 Python 3.9 with pandas 2.3, statsmodels 0.14, scipy 1.13 and numpy 2.0 (`python3 -m venv .venv && .venv/bin/pip install pandas statsmodels scipy numpy`).
 
 ```bash
-.venv/bin/python analysis/build_dataset.py && .venv/bin/python analysis/transcripts.py
-.venv/bin/python analysis/analyze.py core            # H1, H2, H4, exploratory E1–E7 (also: sweep, core-sweep)
+.venv/bin/python analysis/build_dataset.py
+.venv/bin/python analysis/transcripts.py --stages core,sweep
+.venv/bin/python analysis/analyze.py core            # H1, H2, H4, exploratory E1–E7 -> results.json
+.venv/bin/python analysis/analyze.py sweep           # -> results-sweep.json
+.venv/bin/python analysis/analyze.py core,sweep      # pooled -> results-core-sweep.json and tables/
 .venv/bin/python analysis/behaviour_quality.py core  # E4 judges, E5 behaviour classification
 .venv/bin/python analysis/study_meta.py && .venv/bin/python analysis/meta_table.py > paper/appendix-b-tables.md
 .venv/bin/python analysis/build_report.py core       # paper/report/data-core.json and preview-core.html
@@ -92,7 +95,25 @@ node harness/src/judge.ts plan core,sweep && node harness/src/judge.ts run --con
 `MDIT=<path to node_modules/markdown-it> bash paper/tools/build-pdfs.sh` renders both papers with headless Chrome.
 
 ## Licenses
-Third-party material from hono (MIT) and immich (AGPL-3.0) keeps its license; see [NOTICE.md](NOTICE.md).
+- **Code** (`harness/`, `analysis/`, `paper/tools/`, the instruments' scripts and the purpose-built P3 project): MIT, see
+  [LICENSE](LICENSE).
+- **Papers, report, lab notebook, pre-registration and data** (`paper/`, `01-preregistration/`, `data/`, the Markdown documents):
+  [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+- **Third-party material** from hono (MIT) and immich (AGPL-3.0) keeps its license, also where agent diffs, CI logs and
+  transcripts quote it; see [NOTICE.md](NOTICE.md).
+
+## Privacy redactions
+Agent transcripts and logs recorded details of the study machine that are not study data. They were removed from every file
+and from the whole git history before publication; nothing else was changed:
+- the home folder's user name and the host name (now `/Users/study` and `study-host`),
+- Codex account identifiers in rollout headers,
+- the description of one user-installed Codex skill and the names of three enterprise MCP servers that were listed in the
+  harnesses' system context (agents could use neither; see paper §3.5),
+- entries of two directory listings (`/tmp`, `/Applications`) that agents printed while looking for a database, and the names
+  of endpoint-security products.
+
+Re-running the analysis on the redacted data reproduces every file in `data/derived/` byte for byte. Details are in the lab
+notebook (2026-12-12).
 
 ## Conflict of interest
 The ArchUnitTS author commissioned the study. A Claude model designed and ran it while Claude models were also subjects. The

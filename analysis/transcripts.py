@@ -147,7 +147,10 @@ def own_session_dir(ws_dir: str) -> str | None:
     Reading those back is the harness's own mechanism, not access to anything outside the run."""
     if not ws_dir:
         return None
-    return str(Path.home() / ".claude" / "projects" / ws_dir.replace("/", "-").replace(".", "-"))
+    # The workspaces lived at ~/ws/<id>/<project>, so the run's home folder is read from the recorded workspace path,
+    # not from the machine running this script: the scan then gives the same result on any machine.
+    home = ws_dir.split("/ws/", 1)[0] if "/ws/" in ws_dir else str(Path.home())
+    return str(Path(home) / ".claude" / "projects" / ws_dir.replace("/", "-").replace(".", "-"))
 
 
 def leak_reasons(target: str, ws_dir: str):

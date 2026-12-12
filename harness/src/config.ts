@@ -10,7 +10,9 @@ export const WS_ROOT = join(homedir(), 'ws');
 export const EVAL_TMP_ROOT = join(homedir(), 'ws-eval');
 
 export const CODEX_BIN = '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex';
-export const CLAUDE_BIN = '/Users/study/.local/share/fnm/node-versions/v24.22.0/installation/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe';
+export const CLAUDE_BIN =
+	process.env.CLAUDE_BIN ??
+	join(homedir(), '.local/share/fnm/node-versions/v24.22.0/installation/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe');
 
 export type Harness = 'claude' | 'codex';
 

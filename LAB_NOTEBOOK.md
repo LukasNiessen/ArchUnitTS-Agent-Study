@@ -304,7 +304,8 @@ Times are UTC.
     other workspaces, evaluation directories, other sessions' transcripts).
 
 ## 2026-12-06 14:45: pre-registration frozen
-- Tag `prereg-v1` → commit 9956e5d (aae4fae after the 2026-12-07 author-identity rewrite; same tree and date).
+- Tag `prereg-v1` → commit 9956e5d (aae4fae after the 2026-12-07 author-identity rewrite, same tree and date; 4f4b258 after
+  the 2026-12-12 host-detail redaction, same pre-registration file and date).
 - SHA-256 of `01-preregistration/PREREGISTRATION.md`: `9d6a81b8c4c32a91f9dd8c9a96197ed99c4d49b14c33756b388da03d8c256817`.
 - No main-run data exist at this point (only `pilot` stage and the aborted pilot under `data/aborted/`).
 
@@ -471,3 +472,34 @@ Times are UTC.
   committer were rewritten to the account's GitHub noreply address with `git filter-branch --env-filter`. Trees, messages and
   dates are unchanged, so every file hash (including the pre-registration's SHA-256) still holds; commit SHAs changed. Tag
   `prereg-v1` is now aae4fae (was 9956e5d). The old history is kept locally in `.backup/pre-identity-rewrite.bundle`.
+
+## 2026-12-12 12:20 UTC: host details redacted before making the repository public
+- Agent transcripts and logs recorded details of the study machine that are not study data. They were redacted in every file and
+  in every historical version of it (a blob map applied with `git filter-branch --index-filter`). Commit messages, authors and
+  dates are unchanged. Categories:
+  - the home folder's user name and the host name, now `/Users/study` and `study-host`, also inside mangled session paths and
+    the owner column of `ls -l` output;
+  - Codex account identifiers in rollout headers (`creator_user_id`, `creator_account_id`);
+  - the description of one user-installed Codex skill that Codex lists in its system context (the skill is now `user-skill`);
+  - the names of three enterprise MCP servers that Claude Code's init event listed as needing authentication, now
+    `redacted-enterprise-server`; agents ran with `--strict-mcp-config` and an empty config, so none was available to them;
+  - the entries of two directory listings that agents printed while looking for PostgreSQL (`/tmp` in 2 runs, `/Applications`
+    in 4 runs) that are not study files, now `[redacted]`; the names of endpoint-security products in one `rg` error and in the
+    2026-12-06 entry on slow CI.
+- 4,121 of 6,984 file versions changed. The binary files (both PDFs, the P3 tarball) contain none of these strings.
+- The pre-registration file is unchanged (SHA-256 `9d6a81b8…`). Commit SHAs changed again: tag `prereg-v1` is now 4f4b258, same
+  message and date. Its tagger line still carried the machine identity, so the tag was recreated under the noreply identity.
+- Re-running `build_dataset.py`, `transcripts.py --stages core,sweep`, `analyze.py` (core, sweep, core+sweep) and
+  `behaviour_quality.py core` on the redacted data reproduces every file in `data/derived/` byte for byte. Fixes from that check:
+  - `transcripts.py` recognised a run's own Claude Code session folder (reads there are allowed) by the home folder of the machine
+    running the script. It now takes the home folder from the recorded workspace path, so the leakage scan gives the same result
+    on any machine. No output changed.
+  - The README's reproduction commands said `analyze.py core-sweep` and `transcripts.py` without `--stages`. The published outputs
+    were made with `analyze.py core,sweep` and `--stages core,sweep`. Corrected.
+  - `harness/src/config.ts` reads the Claude Code binary from `CLAUDE_BIN` (default: the old location under the home folder).
+    `study_meta.py` builds the path of its local orchestrator log from the home folder.
+- Two checks on the full transcripts, made during the audit (not pre-registered; no exclusions follow):
+  - CI logs went to the shared `/tmp`. Every agent access to a `/tmp` log was to a log written by the same session.
+  - No A or P transcript or CI log contains ArchUnitTS output or names the architecture spec or library (`Architecture rule failed`,
+    `architecture.test.ts`, `toPassAsync`, `from 'archunit'`, `archunit@`). No control-arm run saw the treatment.
+- The history before this rewrite is kept locally in `.backup/pre-public-redaction.bundle` (git-ignored, not published).
