@@ -1,10 +1,14 @@
-# Do executable architecture tests keep AI coding agents on the architecture?
+# Death by a Thousand Imports: Architecture Tests Keep AI Coding Agents from Eroding a Codebase
+
+Lukas Niessen, Tristan Kruse, Jan Heimann
 
 A pre-registered controlled experiment with ArchUnitTS 2.5.5, run on 2026-12-06. The question is whether architecture tests
 in the test suite and CI make coding agents keep to a project's architecture, and what they cost.
 
-- **Paper:** [paper/paper.pdf](paper/paper.pdf) (source [paper/paper.md](paper/paper.md)), the full pre-registered study report
-- **Companion paper for practitioners:** [paper/companion/guardrails.pdf](paper/companion/guardrails.pdf), *Guardrails, not guidelines*
+- **Paper:** [paper/companion/death-by-a-thousand-imports.pdf](paper/companion/death-by-a-thousand-imports.pdf), the preprint on
+  the pre-registered primary comparison (no guardrails versus ArchUnitTS tests)
+- **Study report:** [paper/paper.pdf](paper/paper.pdf) (source [paper/paper.md](paper/paper.md)), the full pre-registered study
+  report with all four arms
 - **Interactive results:** [paper/report/report.html](paper/report/report.html) (reads `data.json`; `build_report.py` writes a
   self-contained `preview-<tag>.html`)
 - **Pre-registration:** [01-preregistration/PREREGISTRATION.md](01-preregistration/PREREGISTRATION.md), frozen as git tag `prereg-v1`

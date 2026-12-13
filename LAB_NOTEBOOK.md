@@ -503,3 +503,10 @@ Times are UTC.
   - No A or P transcript or CI log contains ArchUnitTS output or names the architecture spec or library (`Architecture rule failed`,
     `architecture.test.ts`, `toPassAsync`, `from 'archunit'`, `archunit@`). No control-arm run saw the treatment.
 - The history before this rewrite is kept locally in `.backup/pre-public-redaction.bundle` (git-ignored, not published).
+
+## 2026-12-13 11:38 UTC: companion paper retitled and renamed for arXiv
+- The companion paper is the preprint prepared for arXiv. New title: *Death by a Thousand Imports: Architecture Tests Keep AI
+  Coding Agents from Eroding a Codebase*, by Lukas Niessen, Tristan Kruse and Jan Heimann (co-authors added 2026-12-12). Old
+  title: *Guardrails, Not Guidelines: Executable Architecture Tests Keep AI Coding Agents on the Architecture*.
+- Its files moved from `paper/companion/guardrails.{html,pdf}` to `paper/companion/death-by-a-thousand-imports.{html,pdf}`.
+  Earlier entries use the old path. Only the title changed in this step.
